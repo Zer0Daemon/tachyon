@@ -24,6 +24,8 @@ Tachyon is a high-performance, modular web security scanner. It runs both as a *
 14. [Legacy Aliases](#legacy-aliases)
 15. [Real-World Scenario Examples](#real-world-scenario-examples)
 
+> **Note:** Run `tachyon --list-plugins` at any time to print the current list of built-in check IDs and descriptions.
+
 ---
 
 ## Quick Start
@@ -197,6 +199,16 @@ tachyon --version
 
 ---
 
+### `--list-plugins`
+
+**What it does:** Prints all built-in check IDs with a short description and exits. Useful for confirming which checks are available and what each ID maps to.
+
+```bash
+tachyon --list-plugins
+```
+
+---
+
 ## Scan Profiles
 
 Profiles are the fastest way to configure Tachyon for a specific situation. Each profile sets a complete combination of concurrency, rate limiting, request budget, timeout, and enabled checks. You can still override any individual setting after selecting a profile.
@@ -208,6 +220,8 @@ Profiles are the fastest way to configure Tachyon for a specific situation. Each
 **Defaults:** 5 threads · 2 req/s · 500 requests max · 5 minute timeout
 
 **Checks enabled:** Passive only (header fingerprinting, version auditing, git exposure detection). NO active injection checks.
+
+**Email harvester:** On by default (passive regex over already-fetched HTML/JS — zero extra requests).
 
 **What it does:** Absolute minimum footprint scan. Tachyon will passively examine headers and version signals without sending any payloads or probes that could appear in logs as an attack. Redirects are NOT followed to avoid expanding scope.
 
@@ -235,6 +249,8 @@ tachyon --target https://example.com -X --output json --output-file recon.json
 
 **Checks enabled:** S-001 (SQLi error/differential), X-001/X-010 (XSS), T-001 (path traversal), R-001 (open redirect), I-001 (SSTI). No time-based probes.
 
+**Email harvester:** Off by default. Use `--email` to enable.
+
 **What it does:** Active scanning at a conservative rate. All the most common vulnerability classes are tested, but time-based blind checks (blind SQLi, OS command injection) are excluded to avoid long delays on shared infrastructure.
 
 **Use case:**
@@ -259,6 +275,8 @@ tachyon --target https://staging.example.com -P --rps 4
 **Defaults:** 50 threads · 30 req/s · 10,000 requests max · 10 minute timeout
 
 **Checks enabled:** Same as polite (S-001, XSS, T-001, R-001, I-001).
+
+**Email harvester:** On by default. Use `--no-email` to disable.
 
 **What it does:** The balanced everyday profile — enough concurrency and rate to get through a typical web application quickly without triggering most WAFs. This is the default when no profile flag is passed.
 
@@ -285,6 +303,8 @@ tachyon --target https://example.com -N --output pentest-md --output-file report
 **Defaults:** 150 threads · 100 req/s · 100,000 requests max · 15 minute timeout
 
 **Checks enabled:** Everything in normal PLUS S-002 (blind time-based SQLi) and C-002 (OS command injection). Searchsploit enrichment is enabled automatically. Crawl depth defaults to level 4 (full exhaustive crawl).
+
+**Email harvester:** On by default. Use `--no-email` to disable.
 
 **What it does:** Maximum coverage scan. Blind time-based checks are included, which means Tachyon will deliberately introduce latency in responses to infer injection. This is noisy, resource-intensive, and will almost certainly appear in the target's logs and WAF alerts.
 
@@ -465,6 +485,33 @@ tachyon --target https://example.com --wordlist './seclists/Discovery/Web-Conten
 
 # Legacy alias — same behaviour
 tachyon --target https://example.com --discovery-db ./wordlists/admin-paths.txt
+```
+
+---
+
+### `--email` / `--no-email`
+
+**What it does:** Controls the C-003 email harvester check. When enabled, Tachyon runs a regex pass over every HTML page and JavaScript file the crawler has already fetched, extracting any email addresses it finds. Because this check reuses already-downloaded content it carries **zero extra HTTP cost**.
+
+Harvested addresses are printed in a dedicated `HARVESTED EMAILS` section at the end of the text report and included in all structured output formats (JSON, XML, CSV, SARIF, HTML, pentest-md, pentest-html).
+
+`--no-email` wins when both flags are passed.
+
+**Profile defaults:**
+
+| Profile | Default |
+|---|---|
+| `stealth` (`-X`) | **On** |
+| `polite` (`-P`) | Off |
+| `normal` (`-N`) | **On** |
+| `aggressive` (`-A`) | **On** |
+
+```bash
+# Explicitly enable on a polite scan
+tachyon --target https://example.com -P --email
+
+# Disable on a normal scan (e.g., to keep report clean for delivery)
+tachyon --target https://example.com --no-email
 ```
 
 ---
@@ -853,6 +900,7 @@ Run `tachyon --list-plugins` to see the full list. Here is what each check does:
 | R-001 | Open Redirect | Tests redirect parameters for open redirect vulnerabilities that could be abused for phishing. |
 | I-001 | SSTI | Tests parameters for Server-Side Template Injection by injecting template syntax for common engines (Jinja2, Twig, FreeMarker, etc.). |
 | C-002 | OS Command Injection | Time-based OS command injection probes using shell metacharacters and delay payloads. Aggressive profile only (`-A`). |
+| C-003 | Email Harvester | Regex-scans already-fetched HTML pages and JavaScript files for email addresses. Zero extra HTTP cost — runs over content the crawler collected. Controlled by `--email` / `--no-email`. |
 | E-001 | Searchsploit Enrichment | Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings. |
 
 ---

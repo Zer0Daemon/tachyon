@@ -1,0 +1,1143 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tachyon — Usage Reference</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface2: #21262d;
+      --border: #30363d;
+      --accent: #58a6ff;
+      --accent2: #3fb950;
+      --warn: #f0883e;
+      --danger: #ff7b72;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --code-bg: #1f2428;
+      --tag-bg: #1f3a5f;
+      --sidebar-w: 280px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      font-size: 15px;
+      line-height: 1.65;
+      display: flex;
+    }
+
+    /* ── Sidebar ── */
+    #sidebar {
+      width: var(--sidebar-w);
+      min-width: var(--sidebar-w);
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      height: 100vh;
+      position: sticky;
+      top: 0;
+      overflow-y: auto;
+      padding: 24px 0 40px;
+      flex-shrink: 0;
+    }
+    #sidebar .logo {
+      padding: 0 20px 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    #sidebar .logo span {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 2px;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    #sidebar .logo h1 { font-size: 22px; font-weight: 700; color: var(--text); line-height: 1.2; }
+    #sidebar .logo p { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    #sidebar nav { padding: 0 8px; }
+    #sidebar nav .group-label {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--muted);
+      padding: 12px 12px 4px;
+    }
+    #sidebar nav a {
+      display: block;
+      padding: 6px 12px;
+      border-radius: 6px;
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 13px;
+      transition: background 0.15s, color 0.15s;
+    }
+    #sidebar nav a:hover { background: var(--surface2); color: var(--text); }
+    #sidebar nav a.active { background: var(--tag-bg); color: var(--accent); }
+
+    /* ── Main content ── */
+    #main {
+      flex: 1;
+      padding: 48px 56px;
+      max-width: 900px;
+      min-width: 0;
+    }
+
+    /* ── Hero ── */
+    .hero {
+      background: linear-gradient(135deg, #1a2540 0%, #1a2520 100%);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 36px 40px;
+      margin-bottom: 48px;
+    }
+    .hero .badge {
+      display: inline-block;
+      background: var(--tag-bg);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      padding: 3px 10px;
+      border-radius: 20px;
+      margin-bottom: 12px;
+    }
+    .hero h2 { font-size: 28px; font-weight: 700; margin-bottom: 8px; }
+    .hero p { color: var(--muted); font-size: 14px; max-width: 600px; }
+    .hero .quickstart {
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .hero .quickstart pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 12px;
+      color: var(--accent2);
+      overflow-x: auto;
+      margin: 0;
+    }
+
+    /* ── Sections ── */
+    .section { margin-bottom: 56px; }
+    h2.section-title {
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--text);
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    h2.section-title .section-icon { margin-right: 8px; }
+
+    /* ── Flag cards ── */
+    .flag-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 16px;
+      transition: border-color 0.15s;
+    }
+    .flag-card:hover { border-color: var(--accent); }
+    .flag-card .flag-name {
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 10px;
+      display: inline-block;
+      margin-bottom: 10px;
+    }
+    .flag-card .flag-alias {
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      background: var(--surface2);
+      border-radius: 4px;
+      padding: 2px 8px;
+      margin-left: 8px;
+    }
+    .flag-card .flag-desc { color: var(--text); font-size: 14px; margin-bottom: 12px; }
+    .flag-card .use-case {
+      background: var(--surface2);
+      border-left: 3px solid var(--accent);
+      border-radius: 0 6px 6px 0;
+      padding: 8px 12px;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .flag-card .use-case strong { color: var(--text); }
+    .flag-card pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px 14px;
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 12.5px;
+      color: var(--accent2);
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .flag-card .comment { color: var(--muted); }
+
+    /* ── Warning/danger banners ── */
+    .banner {
+      border-radius: 8px;
+      padding: 12px 16px;
+      font-size: 13px;
+      margin-bottom: 16px;
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+    }
+    .banner.warn { background: #2d1f0a; border: 1px solid var(--warn); color: var(--warn); }
+    .banner.info { background: #0d2137; border: 1px solid var(--accent); color: var(--accent); }
+    .banner.danger { background: #2d0e0e; border: 1px solid var(--danger); color: var(--danger); }
+    .banner .icon { font-size: 16px; flex-shrink: 0; margin-top: 1px; }
+
+    /* ── Profile cards ── */
+    .profile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+    .profile-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+    }
+    .profile-card .profile-tag {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      padding: 3px 10px;
+      border-radius: 20px;
+      margin-bottom: 12px;
+      display: inline-block;
+    }
+    .stealth .profile-tag { background: #1a2d3d; color: #79c0ff; }
+    .polite .profile-tag  { background: #1a2d1f; color: var(--accent2); }
+    .normal .profile-tag  { background: #2d1f0a; color: var(--warn); }
+    .aggressive .profile-tag { background: #2d0e0e; color: var(--danger); }
+    .profile-card h3 { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
+    .profile-card .profile-flag {
+      font-family: monospace;
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .profile-card .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .profile-card .stat {
+      background: var(--surface2);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    .stat .label { color: var(--muted); display: block; font-size: 10px; text-transform: uppercase; letter-spacing: 0.5px; }
+    .stat .val { color: var(--text); font-weight: 600; }
+    .profile-card p { font-size: 13px; color: var(--muted); }
+    .profile-card pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--accent2);
+      overflow-x: auto;
+      margin-top: 12px;
+    }
+
+    /* ── Tables ── */
+    .tbl-wrap { overflow-x: auto; margin-bottom: 16px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    thead tr { background: var(--surface2); }
+    th { padding: 10px 14px; text-align: left; font-weight: 600; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; border-bottom: 1px solid var(--border); }
+    td { padding: 10px 14px; border-bottom: 1px solid var(--border); color: var(--text); vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: var(--surface2); }
+    td code, th code { font-family: monospace; font-size: 12px; background: var(--code-bg); padding: 1px 6px; border-radius: 4px; color: var(--accent); }
+
+    /* ── Scenario cards ── */
+    .scenario {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px 24px;
+      margin-bottom: 16px;
+    }
+    .scenario h3 { font-size: 15px; font-weight: 700; margin-bottom: 4px; color: var(--text); }
+    .scenario .scenario-label { font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+    .scenario pre {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px 16px;
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 12.5px;
+      color: var(--accent2);
+      overflow-x: auto;
+    }
+
+    /* ── Check badges ── */
+    .check-id {
+      font-family: monospace;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--tag-bg);
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    /* ── Misc ── */
+    code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace; font-size: 12.5px; background: var(--code-bg); padding: 1px 6px; border-radius: 4px; color: var(--accent); }
+    .muted { color: var(--muted); }
+    @media (max-width: 900px) {
+      #sidebar { display: none; }
+      #main { padding: 24px 20px; }
+      .profile-grid { grid-template-columns: 1fr; }
+      .hero .quickstart { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+
+<!-- ═══════════════════ SIDEBAR ═══════════════════ -->
+<aside id="sidebar">
+  <div class="logo">
+    <span>Security Scanner</span>
+    <h1>Tachyon</h1>
+    <p>Complete Usage Reference</p>
+  </div>
+  <nav>
+    <div class="group-label">Getting Started</div>
+    <a href="#quick-start">Quick Start</a>
+
+    <div class="group-label">Core</div>
+    <a href="#core-options">Core Options</a>
+    <a href="#profiles">Scan Profiles</a>
+    <a href="#performance">Performance &amp; Safety</a>
+
+    <div class="group-label">Discovery</div>
+    <a href="#crawler">Crawler</a>
+    <a href="#detection">Detection Extensions</a>
+
+    <div class="group-label">Auth</div>
+    <a href="#global-auth">Global Auth Headers</a>
+    <a href="#form-auth">Form-Based Login</a>
+    <a href="#scope">Scope Control</a>
+
+    <div class="group-label">Network &amp; Output</div>
+    <a href="#network">Network Options</a>
+    <a href="#web-ui">Web UI</a>
+    <a href="#checks">Built-in Checks</a>
+    <a href="#output-formats">Output Formats</a>
+    <a href="#legacy">Legacy Aliases</a>
+
+    <div class="group-label">Examples</div>
+    <a href="#scenarios">Real-World Scenarios</a>
+  </nav>
+</aside>
+
+<!-- ═══════════════════ MAIN ═══════════════════ -->
+<main id="main">
+
+  <!-- ── Hero ── -->
+  <div class="hero" id="quick-start">
+    <div class="badge">Usage Reference</div>
+    <h2>Tachyon Scanner</h2>
+    <p>High-performance, modular web vulnerability scanner. Runs as a CLI tool for one-shot assessments or as a Web UI for interactive scan management.</p>
+    <div class="quickstart">
+      <pre><span class="comment"># Simplest scan — normal profile</span>
+tachyon --target https://example.com</pre>
+      <pre><span class="comment"># Launch browser-based Web UI</span>
+tachyon --web --bind 0.0.0.0 --port 8080 --web-no-auth</pre>
+      <pre><span class="comment"># Stealth recon only (no active checks)</span>
+tachyon --target https://example.com -X</pre>
+      <pre><span class="comment"># Full aggressive scan + HTML report</span>
+tachyon --target https://example.com -A --output pentest-html --output-file report.html</pre>
+    </div>
+    <div class="banner warn" style="margin-top:20px;margin-bottom:0">
+      <span class="icon">⚠</span>
+      <span><strong>Legal notice:</strong> Only scan systems you are explicitly authorized to test. Unauthorized scanning is illegal in most jurisdictions.</span>
+    </div>
+  </div>
+
+  <!-- ══════════════════════════════════════════════
+       CORE OPTIONS
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="core-options">
+    <h2 class="section-title"><span class="section-icon">⚙️</span>Core Options</h2>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--target &lt;url&gt;</span></div>
+      <div class="flag-desc">Sets the URL to scan. The only required flag in CLI mode. Tachyon normalizes the URL — adds scheme if missing, applies port/SSL flags.</div>
+      <div class="use-case"><strong>Use case:</strong> Any scan — this is the starting point.</div>
+      <pre>tachyon --target https://shop.example.com
+tachyon --target http://192.168.1.10:8080
+tachyon --target https://api.example.com/v2</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--profile &lt;name&gt;</span></div>
+      <div class="flag-desc">Selects a named scan profile. Profiles are opinionated presets controlling thread count, request rate, budget, timeout, and which checks are enabled. See <a href="#profiles" style="color:var(--accent)">Scan Profiles</a> for full details.</div>
+      <div class="use-case"><strong>Values:</strong> <code>stealth</code>, <code>polite</code>, <code>normal</code> (default), <code>aggressive</code></div>
+      <pre>tachyon --target https://example.com --profile stealth
+tachyon --target https://example.com --profile aggressive</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--threads &lt;n&gt;</span></div>
+      <div class="flag-desc">Sets the number of concurrent worker goroutines. Overrides the profile default. Higher values scan faster but put more load on the target.</div>
+      <div class="use-case"><strong>Use case:</strong> Fine-tune concurrency when the profile default is too fast or too slow.</div>
+      <pre><span class="comment"># Slow it down — 5 workers</span>
+tachyon --target https://example.com --threads 5
+<span class="comment"># Speed up beyond normal profile default</span>
+tachyon --target https://example.com --threads 80</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--timeout &lt;duration&gt;</span></div>
+      <div class="flag-desc">Hard wall-clock timeout for the entire scan. Accepts Go duration strings: <code>30s</code>, <code>2m</code>, <code>10m</code>, <code>1h</code>. When the timeout expires, all workers stop and results collected so far are emitted.</div>
+      <div class="use-case"><strong>Use case:</strong> CI pipelines with a time budget; limiting blast radius on fragile targets.</div>
+      <pre>tachyon --target https://example.com --timeout 5m
+tachyon --target https://example.com --timeout 1h30m</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--output &lt;format&gt;</span></div>
+      <div class="flag-desc">Sets the output format. File-based formats write to <code>./tachyon-report.&lt;ext&gt;</code> by default. <code>text</code> streams to terminal.</div>
+      <div class="tbl-wrap" style="margin-top:10px">
+        <table>
+          <thead><tr><th>Format</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>text</code></td><td>Human-readable terminal output (default)</td></tr>
+            <tr><td><code>json</code></td><td>Machine-readable findings (one JSON object)</td></tr>
+            <tr><td><code>xml</code></td><td>Interop format for legacy tooling</td></tr>
+            <tr><td><code>csv</code></td><td>Spreadsheet-compatible findings export</td></tr>
+            <tr><td><code>sarif</code></td><td>SARIF 2.1 — GitHub Code Scanning, VS Code, Azure DevOps</td></tr>
+            <tr><td><code>html</code></td><td>Interactive analyst dashboard (self-contained HTML file)</td></tr>
+            <tr><td><code>pentest-md</code></td><td>Professional Markdown report for client delivery</td></tr>
+            <tr><td><code>pentest-html</code></td><td>Print-ready HTML report for client delivery</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <pre>tachyon --target https://example.com --output json
+tachyon --target https://example.com --output pentest-html
+tachyon --target https://example.com --output sarif</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--output-format &lt;fmt&gt;</span> <span class="flag-alias">+ --output-file &lt;path&gt;</span></div>
+      <div class="flag-desc"><strong>Dual-output mode.</strong> The terminal UI keeps streaming as normal AND a formatted report is silently written to disk at the same time. If you omit <code>--output-file</code>, it defaults to <code>./tachyon-report.&lt;ext&gt;</code>. Format is inferred from file extension if <code>--output-format</code> is omitted.</div>
+      <div class="use-case"><strong>Use case:</strong> Real-time visibility during a long scan AND a saved report at the end — without running the scan twice.</div>
+      <pre><span class="comment"># Watch progress live, write JSON simultaneously</span>
+tachyon --target https://example.com --output-format json --output-file /tmp/results.json
+<span class="comment"># Infer format from extension</span>
+tachyon --target https://example.com --output-file ./reports/scan.sarif
+<span class="comment"># Write to a directory (file is auto-named)</span>
+tachyon --target https://example.com --output-format html --output-file ./reports/</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--verbose</span></div>
+      <div class="flag-desc">Enables detailed phase and lifecycle logging — shows which checks are running, configuration values, phase transitions, and timing info.</div>
+      <div class="use-case"><strong>Use case:</strong> Troubleshooting; confirming your flags are being applied; understanding why a finding was or wasn't produced.</div>
+      <pre>tachyon --target https://example.com --verbose</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--version</span></div>
+      <div class="flag-desc">Prints the Tachyon version banner and exits.</div>
+      <pre>tachyon --version</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--list-plugins</span></div>
+      <div class="flag-desc">Prints all built-in check IDs with a short description and exits. Useful for confirming which checks are available in your build.</div>
+      <pre>tachyon --list-plugins</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       SCAN PROFILES
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="profiles">
+    <h2 class="section-title"><span class="section-icon">🎯</span>Scan Profiles</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">Profiles are the fastest way to configure Tachyon for a specific situation. Each profile sets concurrency, rate limiting, request budget, timeout, and enabled checks. Any individual setting can still be overridden after selecting a profile.</p>
+
+    <div class="profile-grid">
+      <div class="profile-card stealth">
+        <div class="profile-tag">Stealth</div>
+        <h3>Passive Recon Only</h3>
+        <div class="profile-flag">-X &nbsp;/&nbsp; --profile stealth</div>
+        <div class="stats">
+          <div class="stat"><span class="label">Threads</span><span class="val">5</span></div>
+          <div class="stat"><span class="label">Rate</span><span class="val">2 req/s</span></div>
+          <div class="stat"><span class="label">Budget</span><span class="val">500 reqs</span></div>
+          <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
+        </div>
+        <p>No active injection checks. Header fingerprinting, version auditing, git exposure, and email harvesting only. Zero payloads in logs.</p>
+        <pre>tachyon --target https://example.com -X</pre>
+      </div>
+      <div class="profile-card polite">
+        <div class="profile-tag">Polite</div>
+        <h3>Active, Conservative Rate</h3>
+        <div class="profile-flag">-P &nbsp;/&nbsp; --profile polite</div>
+        <div class="stats">
+          <div class="stat"><span class="label">Threads</span><span class="val">15</span></div>
+          <div class="stat"><span class="label">Rate</span><span class="val">8 req/s</span></div>
+          <div class="stat"><span class="label">Budget</span><span class="val">2,000 reqs</span></div>
+          <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
+        </div>
+        <p>Active checks at a conservative rate. Time-based blind probes excluded. Checks: S-001, XSS, T-001, R-001, I-001.</p>
+        <pre>tachyon --target https://staging.example.com -P</pre>
+      </div>
+      <div class="profile-card normal">
+        <div class="profile-tag">Normal — Default</div>
+        <h3>Balanced Everyday Scan</h3>
+        <div class="profile-flag">-N &nbsp;/&nbsp; --profile normal</div>
+        <div class="stats">
+          <div class="stat"><span class="label">Threads</span><span class="val">50</span></div>
+          <div class="stat"><span class="label">Rate</span><span class="val">30 req/s</span></div>
+          <div class="stat"><span class="label">Budget</span><span class="val">10,000 reqs</span></div>
+          <div class="stat"><span class="label">Timeout</span><span class="val">10 min</span></div>
+        </div>
+        <p>Default when no profile flag is passed. Same checks as polite, higher concurrency and rate. Email harvester on by default.</p>
+        <pre>tachyon --target https://example.com</pre>
+      </div>
+      <div class="profile-card aggressive">
+        <div class="profile-tag">Aggressive</div>
+        <h3>Maximum Coverage</h3>
+        <div class="profile-flag">-A &nbsp;/&nbsp; --profile aggressive</div>
+        <div class="stats">
+          <div class="stat"><span class="label">Threads</span><span class="val">150</span></div>
+          <div class="stat"><span class="label">Rate</span><span class="val">100 req/s</span></div>
+          <div class="stat"><span class="label">Budget</span><span class="val">100,000 reqs</span></div>
+          <div class="stat"><span class="label">Timeout</span><span class="val">15 min</span></div>
+        </div>
+        <p>All checks including S-002 (blind SQLi) and C-002 (OS command injection). Searchsploit enabled. Crawl level 4 (full exhaustive). Noisy — will appear in WAF logs.</p>
+        <pre>tachyon --target https://testlab.example.com -A</pre>
+      </div>
+    </div>
+
+    <div class="banner info">
+      <span class="icon">ℹ</span>
+      <span>Legacy <code>-S</code> is accepted as an alias for <code>-X</code> stealth. Explicit flags like <code>--threads</code>, <code>--rps</code>, <code>--max-requests</code>, and <code>--timeout</code> always override profile defaults.</span>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       PERFORMANCE
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="performance">
+    <h2 class="section-title"><span class="section-icon">⚡</span>Performance &amp; Safety Controls</h2>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--rps &lt;float&gt;</span></div>
+      <div class="flag-desc">Global rate limit in requests per second across all workers combined. <code>0</code> disables the limit. This is a soft cap.</div>
+      <div class="use-case"><strong>Use case:</strong> Staying under an agreed rate limit; avoiding WAF throttling; being a good citizen on shared infrastructure.</div>
+      <pre><span class="comment"># Limit to 5 requests per second</span>
+tachyon --target https://example.com --rps 5
+<span class="comment"># Cap rate on aggressive profile</span>
+tachyon --target https://example.com -A --rps 20</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--max-requests &lt;n&gt;</span></div>
+      <div class="flag-desc">Hard ceiling on total HTTP requests for the scan. Once reached, all workers stop and results are emitted. <code>0</code> disables the cap.</div>
+      <div class="use-case"><strong>Use case:</strong> Pay-per-request API environments; capping blast radius on new targets; enforcing contracted request ceilings.</div>
+      <pre>tachyon --target https://example.com --max-requests 200
+tachyon --target https://example.com -A --max-requests 50000</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       CRAWLER
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="crawler">
+    <h2 class="section-title"><span class="section-icon">🕷️</span>Crawler</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">The crawler discovers URLs, endpoints, and parameters before active checks begin. A deeper crawl finds more attack surface but consumes more request budget.</p>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Flag</th><th>Depth</th><th>Page Limit</th><th>Best For</th></tr></thead>
+        <tbody>
+          <tr><td><code>--crawl1</code></td><td>1 link deep</td><td>10 pages</td><td>Smoke tests, known endpoints</td></tr>
+          <tr><td><code>--crawl2</code> <span style="color:var(--accent2);font-size:11px">default</span></td><td>2 links deep</td><td>40 pages</td><td>Small-to-medium apps</td></tr>
+          <tr><td><code>--crawl3</code></td><td>4 links deep</td><td>200 pages</td><td>Larger apps, nested routing</td></tr>
+          <tr><td><code>--crawl4</code></td><td>Unlimited</td><td>10,000 pages</td><td>Full coverage, CTFs, CI scans (default for <code>-A</code>)</td></tr>
+          <tr><td><code>--crawl-level &lt;n&gt;</code></td><td colspan="3">Numeric alias for <code>--crawlN</code>. Accepts 1–4.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <pre>tachyon --target https://example.com --crawl3
+tachyon --target https://example.com --crawl-level 4</pre>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       DETECTION EXTENSIONS
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="detection">
+    <h2 class="section-title"><span class="section-icon">🔍</span>Detection Extensions</h2>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--signatures &lt;paths&gt;</span></div>
+      <div class="flag-desc">Loads additional YAML signature/template packs. Accepts comma-separated file paths, directory paths, or glob patterns. Tachyon supports Nuclei-template compatibility — see <code>docs/NUCLEI_COMPAT.md</code>.</div>
+      <div class="use-case"><strong>Use case:</strong> Organization-specific checks, recently-disclosed CVEs not yet in core, client-specific vulnerability patterns.</div>
+      <pre>tachyon --target https://example.com --signatures ./my-checks.yaml
+tachyon --target https://example.com --signatures ./signatures/custom/
+tachyon --target https://example.com --signatures ./corp-checks.yaml,./cve-2024/</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--wordlist &lt;paths&gt;</span> <span class="flag-alias">--discovery-db &lt;paths&gt;</span></div>
+      <div class="flag-desc">Supplements the built-in path discovery wordlist. Accepts comma-separated file paths, directories, or glob patterns. Drives the <strong>recursive discovery loop</strong>: D-001 fuzzes the combined wordlist → 200/3xx hits become additional C-001 crawl seeds → the crawler walks each discovered subtree. Also probes sensitive files: <code>.git/HEAD</code>, <code>.env</code>, <code>.DS_Store</code>, <code>web.config</code>, <code>wp-config.php.bak</code>, etc.</div>
+      <div class="use-case"><strong>Use case:</strong> Custom admin path lists, framework-specific hidden directories, pulling in SecLists wordlists.</div>
+      <pre>tachyon --target https://example.com --wordlist ./wordlist/wordlist.txt
+tachyon --target https://example.com --wordlist ./wordlists/common.txt,./wordlists/api-endpoints.txt
+tachyon --target https://example.com --wordlist './seclists/Discovery/Web-Content/*.txt'
+<span class="comment"># Legacy alias — same behaviour</span>
+tachyon --target https://example.com --discovery-db ./wordlists/admin-paths.txt</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--searchsploit</span> <span class="flag-alias">--no-searchsploit</span></div>
+      <div class="flag-desc">Enriches findings by querying your local Searchsploit/ExploitDB database and appending known exploit references to matching findings. Enabled by default in the <code>aggressive</code> profile.</div>
+      <div class="use-case"><strong>Use case:</strong> Enable in aggressive scans for automatic exploit DB references. Disable when Searchsploit is not installed or speed is a priority.</div>
+      <pre><span class="comment"># Force enrichment even in normal profile</span>
+tachyon --target https://example.com --searchsploit
+<span class="comment"># Disable in aggressive profile</span>
+tachyon --target https://example.com -A --no-searchsploit</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--email</span> <span class="flag-alias">--no-email</span></div>
+      <div class="flag-desc">Controls the <strong>email harvester (C-003)</strong>. The harvester regex-scrapes HTML and JS bundles the crawler already fetched — it adds <em>zero extra HTTP requests</em>. Discovered addresses are emitted as C-003 findings and listed in a dedicated <strong>HARVESTED EMAILS</strong> section of the report.
+      <br/><br/>
+      <strong>Profile defaults:</strong>
+      <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+        <li><code>stealth</code> — on</li>
+        <li><code>polite</code> — off (minimize PII collection)</li>
+        <li><code>normal</code> — on</li>
+        <li><code>aggressive</code> — on</li>
+      </ul>
+      An explicit flag always wins. If both <code>--email</code> and <code>--no-email</code> are set, <code>--no-email</code> takes precedence.
+      </div>
+      <div class="use-case"><strong>Use case:</strong> Force-enable harvesting on a polite scan; or suppress it on normal/aggressive when PII collection is out of scope for the engagement.</div>
+      <pre><span class="comment"># Force-enable email harvesting on a polite scan</span>
+tachyon --target https://example.com -P --email
+<span class="comment"># Suppress harvesting on a normal scan</span>
+tachyon --target https://example.com -N --no-email</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       GLOBAL AUTH
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="global-auth">
+    <h2 class="section-title"><span class="section-icon">🔑</span>Authentication — Global Headers</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">These flags tell Tachyon how to authenticate with the target for every request it sends.</p>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--auth-profile &lt;name|path&gt;</span></div>
+      <div class="flag-desc">Loads a reusable authentication profile from a built-in name or a JSON/YAML file. Built-in profiles: <code>api</code> (API key via header), <code>browser-session</code> (session cookie). A custom file can specify headers, cookies, bearer tokens, and a User-Agent.</div>
+      <pre>tachyon --target https://api.example.com --auth-profile api
+tachyon --target https://example.com --auth-profile ./profiles/admin-user.yaml</pre>
+      <div style="margin-top:12px;font-size:13px;color:var(--muted)">Example YAML auth profile:</div>
+      <pre>headers:
+  - "X-API-Key: abc123"
+  - "X-Tenant-ID: corp"
+cookie: "session=eyJhbGci..."
+bearer_token: ""
+user_agent: "Mozilla/5.0 (compatible; Tachyon)"</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--auth-header &lt;k:v&gt;</span></div>
+      <div class="flag-desc">Adds a single request header to every HTTP request. Repeatable for multiple headers. Takes highest precedence over all other header sources.</div>
+      <pre>tachyon --target https://api.example.com \
+  --auth-header "X-API-Key: my-secret-key" \
+  --auth-header "X-Tenant-ID: acme-corp"</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--cookie "&lt;k=v; ...&gt;"</span></div>
+      <div class="flag-desc">Sets the <code>Cookie</code> header for every request. Useful for session-authenticated applications.</div>
+      <div class="use-case"><strong>Use case:</strong> Grab your session cookie from browser DevTools and pass it here to scan authenticated pages.</div>
+      <pre>tachyon --target https://example.com \
+  --cookie "session=abc123; csrf_token=xyz789"</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--cookie-file &lt;path&gt;</span></div>
+      <div class="flag-desc">Loads cookies from a Netscape-format or curl-format cookie file (e.g., exported from a browser or captured with <code>curl --cookie-jar</code>).</div>
+      <pre><span class="comment"># Export cookies from curl and use them</span>
+curl -c cookies.txt -b cookies.txt https://example.com/login -d "user=admin&pass=secret"
+tachyon --target https://example.com --cookie-file cookies.txt</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--bearer-token &lt;token&gt;</span></div>
+      <div class="flag-desc">Sets an <code>Authorization: Bearer &lt;token&gt;</code> header on every request. Shorthand for <code>--auth-header "Authorization: Bearer &lt;token&gt;"</code>.</div>
+      <div class="use-case"><strong>Use case:</strong> OAuth2 / JWT authenticated APIs.</div>
+      <pre>tachyon --target https://api.example.com \
+  --bearer-token "eyJhbGciOiJSUzI1NiIsInR5..."</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--auth-required</span></div>
+      <div class="flag-desc">Causes Tachyon to abort immediately at startup if no authentication is configured. A safety check to prevent accidentally scanning unauthenticated.</div>
+      <div class="use-case"><strong>Use case:</strong> CI pipelines where a missing auth config should be an error, not silently produce unauthenticated results.</div>
+      <pre>tachyon --target https://example.com \
+  --bearer-token "$API_TOKEN" \
+  --auth-required</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       FORM AUTH
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="form-auth">
+    <h2 class="section-title"><span class="section-icon">📝</span>Form-Based Login (Auto-Auth)</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">Tachyon can log into a web application by POSTing credentials to a login endpoint, then carry the resulting session cookies through the entire scan. It monitors for session expiry (401 or redirect to login URL) and re-authenticates automatically.</p>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--login-url &lt;url&gt;</span></div>
+      <div class="flag-desc">The URL of the login form endpoint. <strong>Required to activate auto-auth.</strong> Must be used with <code>--login-user</code> and <code>--login-pass</code>.</div>
+      <pre>tachyon --target https://example.com \
+  --login-url https://example.com/auth/login \
+  --login-user admin \
+  --login-pass secret123</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--login-user &lt;user&gt;</span> <span class="flag-alias">--user</span> &nbsp;&nbsp; <span class="flag-name">--login-pass &lt;pass&gt;</span> <span class="flag-alias">--pass</span></div>
+      <div class="flag-desc">Username and password credentials to POST to the login endpoint. <code>--user</code> and <code>--pass</code> are shorthand aliases.</div>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--login-user-field &lt;name&gt;</span></div>
+      <div class="flag-desc">The HTML form field name for the username. Defaults to <code>username</code>. Change when the app uses a different field (e.g., <code>email</code>, <code>login</code>, <code>user_id</code>).</div>
+      <pre>tachyon --target https://example.com \
+  --login-url https://example.com/login \
+  --login-user admin@corp.com \
+  --login-pass secret \
+  --login-user-field email</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--login-pass-field &lt;name&gt;</span></div>
+      <div class="flag-desc">The HTML form field name for the password. Defaults to <code>password</code>. Change when the app uses a different field (e.g., <code>passwd</code>, <code>pwd</code>).</div>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--relogin-every &lt;n&gt;</span></div>
+      <div class="flag-desc">Forces proactive re-authentication every N requests, regardless of session expiry. Default is <code>0</code> (reactive — re-auth only on 401 or redirect to login URL). Useful when the application has very short session TTLs.</div>
+      <div class="use-case"><strong>Use case:</strong> Apps with aggressive session expiry where reactive re-auth causes missed findings.</div>
+      <pre>tachyon --target https://example.com \
+  --login-url https://example.com/login \
+  --login-user admin \
+  --login-pass secret \
+  --relogin-every 100</pre>
+    </div>
+
+    <div class="scenario" style="margin-top:16px">
+      <h3>Complete form-auth example</h3>
+      <div class="scenario-label">Authenticated web app scan with all form-auth options</div>
+      <pre>tachyon --target https://app.example.com \
+  --login-url https://app.example.com/auth/signin \
+  --login-user "testuser@example.com" \
+  --login-pass "TestP@ssw0rd!" \
+  --login-user-field email \
+  --login-pass-field password \
+  --relogin-every 200 \
+  --profile normal \
+  --output pentest-md \
+  --output-file report.md</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       SCOPE
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="scope">
+    <h2 class="section-title"><span class="section-icon">🗺️</span>Scope Control</h2>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--scope &lt;file&gt;</span></div>
+      <div class="flag-desc">Loads a YAML scope definition restricting which URLs and parameters Tachyon interacts with. Supports: <code>in_scope</code>, <code>out_of_scope</code>, <code>authenticated_params</code> (not fuzzed), and <code>auth_required_paths</code>.</div>
+      <div class="use-case"><strong>Use case:</strong> Bug bounty programs with a defined scope; preventing Tachyon from crawling into linked third-party domains.</div>
+      <pre>in_scope:
+  - "https://app.example.com/*"
+  - "https://api.example.com/v2/*"
+out_of_scope:
+  - "https://app.example.com/admin/billing/*"
+  - "https://cdn.example.com/*"
+authenticated_params:
+  - "session"
+  - "csrf_token"
+auth_required_paths:
+  - "/dashboard"
+  - "/api/private"</pre>
+      <pre style="margin-top:8px">tachyon --target https://app.example.com --scope ./scope.yaml</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       NETWORK
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="network">
+    <h2 class="section-title"><span class="section-icon">🌐</span>Network Options</h2>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--useragent &lt;string&gt;</span></div>
+      <div class="flag-desc">Overrides the default User-Agent header sent with every request.</div>
+      <div class="use-case"><strong>Use case:</strong> Bypassing simple UA-based bot detection; matching a specific expected client for API compatibility.</div>
+      <pre><span class="comment"># Mimic Chrome on Windows</span>
+tachyon --target https://example.com \
+  --useragent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36"</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--useproxy &lt;url&gt;</span></div>
+      <div class="flag-desc">Routes all Tachyon HTTP requests through an HTTP or HTTPS proxy.</div>
+      <div class="use-case"><strong>Use case:</strong> Inspecting Tachyon's requests in Burp Suite; routing through a corporate proxy; testing from a specific network egress point.</div>
+      <pre><span class="comment"># Route through Burp Suite</span>
+tachyon --target https://example.com --useproxy http://127.0.0.1:8080
+<span class="comment"># Corporate proxy</span>
+tachyon --target https://internal.example.com --useproxy http://proxy.corp.example.com:3128</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       WEB UI
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="web-ui">
+    <h2 class="section-title"><span class="section-icon">🖥️</span>Web UI</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">Tachyon includes a built-in browser-based interface for managing and monitoring scans without using the command line.</p>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--web</span></div>
+      <div class="flag-desc">Starts Tachyon in Web UI mode. Serves the UI and exposes <code>/api/scan</code> endpoints for creating and managing scan jobs.</div>
+      <pre>tachyon --web</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--bind &lt;addr&gt;</span></div>
+      <div class="flag-desc">Network interface the Web UI listens on. Default: <code>127.0.0.1</code> (loopback only). Set to <code>0.0.0.0</code> to listen on all interfaces (required for Docker, VMs, or Replit).</div>
+      <pre><span class="comment"># Localhost only (safest)</span>
+tachyon --web --bind 127.0.0.1
+<span class="comment"># All interfaces — use with auth token or firewall</span>
+tachyon --web --bind 0.0.0.0</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--port &lt;n&gt;</span></div>
+      <div class="flag-desc">TCP port the Web UI listens on. Default: <code>8080</code>.</div>
+      <pre>tachyon --web --port 9090</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--web-token &lt;token&gt;</span></div>
+      <div class="flag-desc">Sets a static auth token required to access the Web UI. Clients send it in the <code>X-Tachyon-Token</code> header or as a <code>?token=</code> query parameter. If omitted and <code>--web-no-auth</code> is not set, a random token is generated and printed at startup.</div>
+      <pre>tachyon --web --bind 0.0.0.0 --port 8080 --web-token "my-secret-team-token"</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--web-no-auth</span></div>
+      <div class="flag-desc">Disables all authentication on the Web UI. Any client that can reach the port gets full access.</div>
+      <div class="banner danger" style="margin-top:10px">
+        <span class="icon">🚨</span>
+        <span><strong>Danger:</strong> Local development use only. Never expose this configuration on a public or shared network.</span>
+      </div>
+      <pre>tachyon --web --bind 127.0.0.1 --port 8080 --web-no-auth</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--allow-private</span></div>
+      <div class="flag-desc">Allows the Web UI to submit scans targeting RFC1918 private IP ranges, loopback addresses, and link-local addresses. Cloud metadata endpoints (e.g., <code>169.254.169.254</code>) are always blocked regardless of this flag.</div>
+      <div class="use-case"><strong>Use case:</strong> Scanning internal lab infrastructure, Docker networks, or localhost test servers via the Web UI.</div>
+      <pre>tachyon --web --bind 0.0.0.0 --port 8080 --web-no-auth --allow-private</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       BUILT-IN CHECKS
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="checks">
+    <h2 class="section-title"><span class="section-icon">🛡️</span>Built-in Check Reference</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:16px">Run <code>tachyon --list-plugins</code> to print the full list at any time.</p>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>ID</th><th>Name</th><th>Profile</th><th>Description</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="check-id">H-001 / H-002</span></td>
+            <td>Header Fingerprint</td>
+            <td>All</td>
+            <td>Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP), and information leakage.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">V-*</span></td>
+            <td>Version Audit</td>
+            <td>All</td>
+            <td>Compares detected software versions (web server, frameworks, libraries) against a known-vulnerable version database. Flags outdated software.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">C-001</span></td>
+            <td>Crawl Seed Extraction</td>
+            <td>All</td>
+            <td>Extracts links, form actions, JS-referenced endpoints, and API paths to feed into active checks. Receives every D-001 hit as an additional seed. Not a vulnerability check — builds the attack surface.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">C-003</span></td>
+            <td>Email Harvester</td>
+            <td>All (except polite default)</td>
+            <td>Regex-scrapes HTML and JS bundles the crawler already fetched for email addresses. Zero extra HTTP requests. Emitted as C-003 findings in a dedicated HARVESTED EMAILS report section. Controlled via <code>--email</code> / <code>--no-email</code>.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">D-001</span></td>
+            <td>Path Discovery</td>
+            <td>All</td>
+            <td>Brute-forces common paths, sensitive files, and VCS metadata (<code>.git/HEAD</code>, <code>.env</code>, <code>.DS_Store</code>, <code>web.config</code>, etc.) using the built-in wordlist plus <code>--wordlist</code> additions. Hits are recursively fed back into C-001.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">G-001</span></td>
+            <td>Git Exposure</td>
+            <td>All</td>
+            <td>Checks whether <code>/.git/</code> is publicly accessible, allowing source code and commit history to be downloaded.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">S-001</span></td>
+            <td>SQL Injection</td>
+            <td>Polite+</td>
+            <td>Tests discovered parameters for SQL injection using error-based and differential (boolean) techniques. Covers GET/POST parameters and common injection points.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">S-002</span></td>
+            <td>Blind SQL Injection</td>
+            <td><strong>Aggressive only</strong></td>
+            <td>Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. Uses multi-trial median RTT with control probes to filter jitter.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">X-001 / X-010</span></td>
+            <td>XSS / Reflection</td>
+            <td>Polite+</td>
+            <td>Tests parameters for reflected XSS and general reflection. Includes payload bypass variations and double-stage confirmation with unique markers.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">T-001</span></td>
+            <td>Path Traversal / LFI</td>
+            <td>Polite+</td>
+            <td>Tests for directory traversal vulnerabilities that allow reading files outside the web root. Includes URL-encoded, double-encoded, overlong Unicode, and null-byte variants.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">R-001</span></td>
+            <td>Open Redirect</td>
+            <td>Polite+</td>
+            <td>Tests redirect parameters for open redirect vulnerabilities abusable for phishing. Detects via Location headers, Refresh headers, meta tags, and JS assignments.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">I-001</span></td>
+            <td>SSTI</td>
+            <td>Polite+</td>
+            <td>Tests parameters for Server-Side Template Injection by injecting arithmetic syntax for Jinja2, Twig, FreeMarker, Velocity, and other engines.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">C-002</span></td>
+            <td>OS Command Injection</td>
+            <td><strong>Aggressive only</strong></td>
+            <td>Time-based OS command injection probes using shell metacharacters and delay payloads for both POSIX and Windows targets. Statistical RTT filtering to reduce false positives.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">E-001</span></td>
+            <td>Searchsploit Enrichment</td>
+            <td>Aggressive default</td>
+            <td>Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       OUTPUT FORMATS
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="output-formats">
+    <h2 class="section-title"><span class="section-icon">📄</span>Output Formats</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Format</th><th>Extension</th><th>Best For</th></tr></thead>
+        <tbody>
+          <tr><td><code>text</code></td><td>stdout</td><td>Real-time terminal review</td></tr>
+          <tr><td><code>json</code></td><td><code>.json</code></td><td>Automation, SIEM ingestion, custom tooling</td></tr>
+          <tr><td><code>xml</code></td><td><code>.xml</code></td><td>Legacy toolchain interop</td></tr>
+          <tr><td><code>csv</code></td><td><code>.csv</code></td><td>Spreadsheet triage, ticket creation</td></tr>
+          <tr><td><code>sarif</code></td><td><code>.sarif</code></td><td>GitHub Code Scanning, VS Code, Azure DevOps</td></tr>
+          <tr><td><code>html</code></td><td><code>.html</code></td><td>Interactive analyst dashboard</td></tr>
+          <tr><td><code>pentest-md</code></td><td><code>.md</code></td><td>Client deliverable — Markdown</td></tr>
+          <tr><td><code>pentest-html</code></td><td><code>.html</code></td><td>Client deliverable — print-ready HTML/PDF</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       LEGACY ALIASES
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="legacy">
+    <h2 class="section-title"><span class="section-icon">🔄</span>Legacy Aliases</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:16px">These flags maintain compatibility with older Tachyon versions and Nikto-style usage. They map directly to their modern equivalents.</p>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>Legacy Flag</th><th>Modern Equivalent</th></tr></thead>
+        <tbody>
+          <tr><td><code>-host</code> / <code>-url</code></td><td><code>--target</code></td></tr>
+          <tr><td><code>-maxtime</code></td><td><code>--timeout</code></td></tr>
+          <tr><td><code>-Format</code></td><td><code>--output</code></td></tr>
+          <tr><td><code>-Add-header</code></td><td><code>--auth-header</code></td></tr>
+          <tr><td><code>-followredirects</code></td><td>Enables redirect following</td></tr>
+          <tr><td><code>-nocookies</code></td><td>Disables cookie jar</td></tr>
+          <tr><td><code>-ssl</code> / <code>-nossl</code></td><td>Force / disable HTTPS</td></tr>
+          <tr><td><code>-ipv4</code> / <code>-ipv6</code></td><td>Force address family preference</td></tr>
+          <tr><td><code>-port</code></td><td>Target port override</td></tr>
+          <tr><td><code>-vhost</code></td><td>Override Host header</td></tr>
+          <tr><td><code>-output</code></td><td><code>--output</code> / <code>--output-file</code></td></tr>
+          <tr><td><code>-list-plugins</code></td><td><code>--list-plugins</code></td></tr>
+          <tr><td><code>-S</code></td><td><code>-X</code> (stealth profile)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       REAL-WORLD SCENARIOS
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="scenarios">
+    <h2 class="section-title"><span class="section-icon">🚀</span>Real-World Scenario Examples</h2>
+
+    <div class="scenario">
+      <h3>Scenario 1 — Bug Bounty Recon</h3>
+      <div class="scenario-label">Passive only, no active checks, JSON output for later analysis</div>
+      <pre>tachyon --target https://target.bugbounty.com \
+  -X \
+  --output json \
+  --output-file recon-$(date +%Y%m%d).json \
+  --verbose</pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 2 — Authorized API Security Assessment</h3>
+      <div class="scenario-label">Polite profile, bearer token auth, Markdown report</div>
+      <pre>tachyon --target https://api.example.com/v2 \
+  --profile polite \
+  --bearer-token "$API_TOKEN" \
+  --auth-required \
+  --rps 5 \
+  --output pentest-md \
+  --output-file api-assessment.md</pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 3 — Authenticated Web App Full Scan with Form Login</h3>
+      <div class="scenario-label">Normal profile, form-based auto-auth, deep crawl, HTML report</div>
+      <pre>tachyon --target https://app.example.com \
+  --login-url https://app.example.com/login \
+  --login-user "auditor@example.com" \
+  --login-pass "AuditP@ss!" \
+  --login-user-field email \
+  --relogin-every 150 \
+  --profile normal \
+  --crawl3 \
+  --output-format pentest-html \
+  --output-file pentest-report.html</pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 4 — CI/CD Pipeline Scan</h3>
+      <div class="scenario-label">Fast, bounded, SARIF output for GitHub Code Scanning integration</div>
+      <pre>tachyon --target https://staging.myapp.io \
+  --profile polite \
+  --bearer-token "$STAGING_TOKEN" \
+  --auth-required \
+  --timeout 5m \
+  --max-requests 1000 \
+  --output sarif \
+  --output-file results.sarif
+<span class="comment"># Exit code reflects whether findings were produced</span></pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 5 — Internal Lab: Full Aggressive Scan Through Burp Suite</h3>
+      <div class="scenario-label">Maximum coverage, all traffic proxied through Burp for inspection</div>
+      <pre>tachyon --target http://192.168.100.50:8080 \
+  -A \
+  --useproxy http://127.0.0.1:8080 \
+  --useragent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+  --output pentest-html \
+  --output-file lab-report.html \
+  --verbose</pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 6 — Scoped Bug Bounty Scan with Custom Signatures</h3>
+      <div class="scenario-label">Scope-restricted, custom CVE signatures, external API wordlist</div>
+      <pre>tachyon --target https://example.com \
+  -N \
+  --scope ./bounty-scope.yaml \
+  --signatures ./cve-2024-checks/ \
+  --wordlist ./wordlists/api-routes.txt \
+  --no-searchsploit \
+  --output json \
+  --output-file findings.json</pre>
+    </div>
+
+    <div class="scenario">
+      <h3>Scenario 7 — Web UI for Team-Shared Scanning</h3>
+      <div class="scenario-label">Shared UI with token auth, private network scanning enabled</div>
+      <pre>tachyon --web \
+  --bind 0.0.0.0 \
+  --port 8080 \
+  --web-token "team-shared-secret-2024" \
+  --allow-private</pre>
+      <div style="margin-top:12px;font-size:13px;color:var(--muted)">Open <code>http://&lt;your-ip&gt;:8080</code> in a browser. Send the token in the <code>X-Tachyon-Token</code> header or append <code>?token=team-shared-secret-2024</code> to the URL.</div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+  // Highlight active sidebar link on scroll
+  const links = document.querySelectorAll('#sidebar nav a');
+  const sections = [...links].map(l => document.querySelector(l.getAttribute('href')));
+  const obs = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (e.isIntersecting) {
+        links.forEach(l => l.classList.remove('active'));
+        const active = [...links].find(l => l.getAttribute('href') === '#' + e.target.id);
+        if (active) active.classList.add('active');
+      }
+    });
+  }, { rootMargin: '-20% 0px -70% 0px' });
+  sections.forEach(s => s && obs.observe(s));
+</script>
+</body>
+</html>
