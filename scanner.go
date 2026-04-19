@@ -157,6 +157,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 checks.NewHeaderFingerprint(),
                 checks.NewVersionAudit(),
                 checks.NewGitExposure(),
+                checks.NewCORSCheck(),
+                checks.NewCookieFlags(),
+                checks.NewJWTCheck(),
         }
         if strings.TrimSpace(cfg.Signatures) != "" {
                 paths := strings.Split(cfg.Signatures, ",")
@@ -249,6 +252,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 checks.NewTraversal(),
                 checks.NewOpenRedirect(),
                 checks.NewSSTI(),
+                checks.NewMethodTamper(),
+                checks.NewBackupFiles(),
+                checks.NewSSRFMetadata(),
         }
         if cfg.Profile == "aggressive" {
                 vulnChecks = append(vulnChecks,

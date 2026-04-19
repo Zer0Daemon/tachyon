@@ -197,6 +197,92 @@ var refsByID = map[string]Info{
 	},
 
 	// =======================================================================
+	// OWASP Top 10 coverage extensions
+	// =======================================================================
+	"CR-001": {
+		Impact: "Permissive CORS lets attacker-controlled origins read " +
+			"authenticated responses from the victim's browser. When the " +
+			"origin is reflected and credentials are allowed, any page the " +
+			"user visits can read their session-scoped data from this host — " +
+			"the same-origin policy becomes a no-op for this application.",
+		CVSSBase:    8.1,
+		Remediation: "Validate Origin against an explicit allow-list; never reflect an arbitrary origin with Access-Control-Allow-Credentials: true; never combine ACAO: * with credentials. For subdomain allow-lists, match with dot boundaries (endsWith '.trusted.com') to prevent suffix-bypass via 'trusted.com.attacker'.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-942", URL: "https://cwe.mitre.org/data/definitions/942.html", Title: "Permissive Cross-domain Policy with Untrusted Domains"},
+			{Source: "owasp", ID: "A05:2021", URL: "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/", Title: "OWASP Top 10 — Security Misconfiguration"},
+			{Source: "portswigger", URL: "https://portswigger.net/web-security/cors", Title: "PortSwigger Academy — CORS"},
+		},
+	},
+	"K-001": {
+		Impact: "Cookies without Secure can leak over plaintext HTTP; without " +
+			"HttpOnly they can be stolen by any XSS on the origin; without " +
+			"SameSite they are delivered on cross-site requests enabling CSRF. " +
+			"Session-bearing cookies with any of these misconfigurations " +
+			"directly undermine session confidentiality and integrity.",
+		CVSSBase:    5.3,
+		Remediation: "Set Secure, HttpOnly, and SameSite=Lax (or Strict) on every session-bearing cookie. Use SameSite=None only in combination with Secure, and only where cross-site context is legitimately required.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-614", URL: "https://cwe.mitre.org/data/definitions/614.html", Title: "Sensitive Cookie Without Secure Attribute"},
+			{Source: "cwe", ID: "CWE-1004", URL: "https://cwe.mitre.org/data/definitions/1004.html", Title: "Sensitive Cookie Without HttpOnly Flag"},
+			{Source: "owasp", ID: "A05:2021", URL: "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/", Title: "OWASP Top 10 — Security Misconfiguration"},
+		},
+	},
+	"B-001": {
+		Impact: "Backup and editor-swap files left in the document root expose " +
+			"application source code, database dumps, or earlier revisions of " +
+			"configuration. Archives and SQL dumps frequently contain " +
+			"credentials, API keys, or full user tables.",
+		CVSSBase:    7.5,
+		Remediation: "Remove backup, temp, and editor swap files from the web root at deploy time. Configure the web server to deny requests for *.bak, *.old, *~, *.swp, and common archive extensions. Rotate any credentials present in exposed content.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-530", URL: "https://cwe.mitre.org/data/definitions/530.html", Title: "Exposure of Backup File to an Unauthorized Control Sphere"},
+			{Source: "owasp", ID: "A05:2021", URL: "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/", Title: "OWASP Top 10 — Security Misconfiguration"},
+		},
+	},
+	"M-001": {
+		Impact: "Dangerous HTTP methods (PUT/DELETE/PATCH) enabled on the " +
+			"origin can provide arbitrary file upload, resource destruction, " +
+			"or modification primitives. TRACE enables Cross-Site Tracing " +
+			"(XST), which can be chained with XSS to defeat HttpOnly cookies " +
+			"on older clients.",
+		CVSSBase:    7.5,
+		Remediation: "Disable PUT, DELETE, PATCH, TRACE, and CONNECT at the web-server or reverse-proxy layer unless the application explicitly requires them. For REST APIs, restrict mutating verbs to authenticated and authorised routes only.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-650", URL: "https://cwe.mitre.org/data/definitions/650.html", Title: "Trusting HTTP Permission Methods on the Server Side"},
+			{Source: "owasp", ID: "A05:2021", URL: "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/", Title: "OWASP Top 10 — Security Misconfiguration"},
+		},
+	},
+	"J-001": {
+		Impact: "A JWT library that accepts alg:none allows any attacker to " +
+			"mint tokens for any user. The server treats the header's alg " +
+			"field as authoritative and skips signature verification, so " +
+			"swapping a valid token's header to alg:none and blanking the " +
+			"signature yields full authentication bypass.",
+		CVSSBase:    9.8,
+		Remediation: "Reject tokens whose header declares alg:none outright. Validate the algorithm against an explicit allow-list (e.g. HS256, RS256). Prefer libraries that require the algorithm to be pinned at verification time rather than read from the token header.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-347", URL: "https://cwe.mitre.org/data/definitions/347.html", Title: "Improper Verification of Cryptographic Signature"},
+			{Source: "owasp", ID: "A02:2021", URL: "https://owasp.org/Top10/A02_2021-Cryptographic_Failures/", Title: "OWASP Top 10 — Cryptographic Failures"},
+			{Source: "portswigger", URL: "https://portswigger.net/web-security/jwt", Title: "PortSwigger Academy — JWT attacks"},
+		},
+	},
+	"SS-001": {
+		Impact: "SSRF to cloud instance metadata yields IAM credentials for " +
+			"the compute role the app runs under. Those credentials can be " +
+			"used from anywhere with the right API endpoint, often granting " +
+			"wide access to S3/GCS buckets, KMS keys, compute control, and " +
+			"other services in the account. This is one of the highest-" +
+			"impact SSRF primitives possible.",
+		CVSSBase:    9.8,
+		Remediation: "Validate URLs supplied to server-side fetchers against an allow-list of approved hosts. Block the cloud metadata IP ranges (169.254.169.254, 100.100.100.200, fd00:ec2::254) at the application layer. On AWS, migrate to IMDSv2 which requires a session token and is resistant to SSRF. Run fetchers in a network namespace without a route to the metadata service.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-918", URL: "https://cwe.mitre.org/data/definitions/918.html", Title: "Server-Side Request Forgery (SSRF)"},
+			{Source: "owasp", ID: "A10:2021", URL: "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/", Title: "OWASP Top 10 — SSRF"},
+			{Source: "portswigger", URL: "https://portswigger.net/web-security/ssrf", Title: "PortSwigger Academy — SSRF"},
+		},
+	},
+
+	// =======================================================================
 	// Chain family — synthetic findings from the correlation pass
 	// =======================================================================
 	"CH-001": {
