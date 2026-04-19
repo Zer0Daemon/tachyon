@@ -2,19 +2,19 @@
 package main
 
 import (
-	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"fmt"
-	"log"
-	"os"
-	"time"
+        "context"
+        "crypto/rand"
+        "encoding/hex"
+        "fmt"
+        "log"
+        "os"
+        "time"
 
-	"github.com/Zer0Daemon/tachyon/internal/config"
+        "github.com/Zer0Daemon/tachyon/internal/config"
 )
 
 func printBanner() {
-	fmt.Println(`
+        fmt.Println(`
 @@@@@@@   @@@@@@    @@@@@@@  @@@  @@@  @@@ @@@   @@@@@@   @@@  @@@  
 @@@@@@@  @@@@@@@@  @@@@@@@@  @@@  @@@  @@@ @@@  @@@@@@@@  @@@@ @@@  
   @@!    @@!  @@@  !@@       @@!  @@@  @@! !@@  @@!  @@@  @@!@!@@@  
@@ -28,138 +28,138 @@ func printBanner() {
 }
 
 func generateWebToken() string {
-	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
-		return "tachyon-insecure-fallback-token"
-	}
-	return hex.EncodeToString(b)
+        b := make([]byte, 24)
+        if _, err := rand.Read(b); err != nil {
+                return "tachyon-insecure-fallback-token"
+        }
+        return hex.EncodeToString(b)
 }
 
 func main() {
-	log.SetFlags(0)
+        log.SetFlags(0)
 
-	// Check for --web mode and related flags before full CLI parsing.
-	webMode := false
-	webPort := 8080
-	webBind := "127.0.0.1" // SAFE DEFAULT: loopback only
-	webToken := ""
-	webAllowPrivate := false
-	webNoAuth := false
+        // Check for --web mode and related flags before full CLI parsing.
+        webMode := false
+        webPort := 8080
+        webBind := "127.0.0.1" // SAFE DEFAULT: loopback only
+        webToken := ""
+        webAllowPrivate := false
+        webNoAuth := false
 
-	filteredArgs := make([]string, 0, len(os.Args[1:]))
-	for i := 0; i < len(os.Args[1:]); i++ {
-		arg := os.Args[1:][i]
-		switch {
-		case arg == "--web":
-			webMode = true
-			continue
-		case arg == "--port" && i+1 < len(os.Args[1:]):
-			fmt.Sscan(os.Args[1:][i+1], &webPort)
-			i++
-			continue
-		case arg == "--bind" && i+1 < len(os.Args[1:]):
-			webBind = os.Args[1:][i+1]
-			i++
-			continue
-		case arg == "--web-token" && i+1 < len(os.Args[1:]):
-			webToken = os.Args[1:][i+1]
-			i++
-			continue
-		case arg == "--allow-private":
-			webAllowPrivate = true
-			continue
-		case arg == "--web-no-auth":
-			webNoAuth = true
-			continue
-		}
-		filteredArgs = append(filteredArgs, arg)
-	}
+        filteredArgs := make([]string, 0, len(os.Args[1:]))
+        for i := 0; i < len(os.Args[1:]); i++ {
+                arg := os.Args[1:][i]
+                switch {
+                case arg == "--web":
+                        webMode = true
+                        continue
+                case arg == "--port" && i+1 < len(os.Args[1:]):
+                        fmt.Sscan(os.Args[1:][i+1], &webPort)
+                        i++
+                        continue
+                case arg == "--bind" && i+1 < len(os.Args[1:]):
+                        webBind = os.Args[1:][i+1]
+                        i++
+                        continue
+                case arg == "--web-token" && i+1 < len(os.Args[1:]):
+                        webToken = os.Args[1:][i+1]
+                        i++
+                        continue
+                case arg == "--allow-private":
+                        webAllowPrivate = true
+                        continue
+                case arg == "--web-no-auth":
+                        webNoAuth = true
+                        continue
+                }
+                filteredArgs = append(filteredArgs, arg)
+        }
 
-	if webMode {
-		// Generate a token if not supplied, unless user explicitly disabled auth.
-		if webToken == "" && !webNoAuth {
-			webToken = generateWebToken()
-			log.Printf("[INFO] Generated web UI auth token: %s", webToken)
-			log.Printf("[INFO] Send it as 'X-Tachyon-Token' header or '?token=' query param.")
-		}
-		if webNoAuth {
-			log.Printf("[WARN] --web-no-auth set: web UI is UNAUTHENTICATED. Do not expose publicly.")
-		}
-		if webBind == "0.0.0.0" || webBind == "::" {
-			log.Printf("[WARN] --bind %s: web UI is reachable on all interfaces.", webBind)
-			log.Printf("[WARN] Ensure firewall rules and authentication are in place.")
-		}
+        if webMode {
+                // Generate a token if not supplied, unless user explicitly disabled auth.
+                if webToken == "" && !webNoAuth {
+                        webToken = generateWebToken()
+                        log.Printf("[INFO] Generated web UI auth token: %s", webToken)
+                        log.Printf("[INFO] Send it as 'X-Tachyon-Token' header or '?token=' query param.")
+                }
+                if webNoAuth {
+                        log.Printf("[WARN] --web-no-auth set: web UI is UNAUTHENTICATED. Do not expose publicly.")
+                }
+                if webBind == "0.0.0.0" || webBind == "::" {
+                        log.Printf("[WARN] --bind %s: web UI is reachable on all interfaces.", webBind)
+                        log.Printf("[WARN] Ensure firewall rules and authentication are in place.")
+                }
 
-		opts := WebServerOptions{
-			Bind:         webBind,
-			Port:         webPort,
-			Token:        webToken,
-			AllowPrivate: webAllowPrivate,
-			NoAuth:       webNoAuth,
-		}
-		if err := StartWebServer(opts); err != nil {
-			log.Fatalf("Web server error: %v\n", err)
-		}
-		return
-	}
+                opts := WebServerOptions{
+                        Bind:         webBind,
+                        Port:         webPort,
+                        Token:        webToken,
+                        AllowPrivate: webAllowPrivate,
+                        NoAuth:       webNoAuth,
+                }
+                if err := StartWebServer(opts); err != nil {
+                        log.Fatalf("Web server error: %v\n", err)
+                }
+                return
+        }
 
-	cfg, err := config.ParseArgs(filteredArgs)
-	if err != nil {
-		fmt.Printf("Error: %v\n\n", err)
-		printHelp()
-		os.Exit(1)
-	}
+        cfg, err := config.ParseArgs(filteredArgs)
+        if err != nil {
+                fmt.Printf("Error: %v\n\n", err)
+                printHelp()
+                os.Exit(1)
+        }
 
-	if cfg.ShowHelp {
-		printHelp()
-		return
-	}
-	if cfg.ListPlugins {
-		printPluginList()
-		return
-	}
-	if cfg.ShowVersion {
-		printBanner()
-		return
-	}
+        if cfg.ShowHelp {
+                printHelp()
+                return
+        }
+        if cfg.ListPlugins {
+                printPluginList()
+                return
+        }
+        if cfg.ShowVersion {
+                printBanner()
+                return
+        }
 
-	if cfg.Target == "" {
-		fmt.Printf("Error: missing target (use --target or -host/-url)\n\n")
-		printHelp()
-		os.Exit(1)
-	}
+        if cfg.Target == "" {
+                fmt.Printf("Error: missing target (use --target or -host/-url)\n\n")
+                printHelp()
+                os.Exit(1)
+        }
 
-	printBanner()
+        printBanner()
 
-	// Startup summary. Compact block printed before the scan begins;
-	// --verbose adds a longer detail line underneath.
-	fmt.Printf("\n  Target    %s\n", cfg.Target)
-	fmt.Printf("  Profile   %s\n", config.ProfileDescription(cfg.Profile))
-	authMode := "none"
-	if len(cfg.AddHeaders) > 0 || cfg.Cookie != "" || cfg.BearerToken != "" || cfg.AuthProfile != "" {
-		authMode = "configured"
-	}
-	fmt.Printf("  Auth      %s\n", authMode)
-	fmt.Printf("  Est. time %s\n\n", estimateScanDuration(cfg))
+        // Startup summary. Compact block printed before the scan begins;
+        // --verbose adds a longer detail line underneath.
+        fmt.Printf("\n  Target    %s\n", cfg.Target)
+        fmt.Printf("  Profile   %s\n", config.ProfileDescription(cfg.Profile))
+        authMode := "none"
+        if len(cfg.AddHeaders) > 0 || cfg.Cookie != "" || cfg.BearerToken != "" || cfg.AuthProfile != "" {
+                authMode = "configured"
+        }
+        fmt.Printf("  Auth      %s\n", authMode)
+        fmt.Printf("  Est. time %s\n\n", estimateScanDuration(cfg))
 
-	if cfg.Verbose {
-		log.Printf("threads=%d timeout=%s rps=%.1f max-requests=%d output=%s",
-			cfg.Threads, cfg.Timeout, cfg.RPS, cfg.MaxRequests, cfg.Output)
-	}
+        if cfg.Verbose {
+                log.Printf("threads=%d timeout=%s rps=%.1f max-requests=%d output=%s",
+                        cfg.Threads, cfg.Timeout, cfg.RPS, cfg.MaxRequests, cfg.Output)
+        }
 
-	err = RunScannerWithConfig(context.Background(), cfg)
-	if err != nil {
-		log.Fatalf("Scan failed: %v\n", err)
-	}
+        err = RunScannerWithConfig(context.Background(), cfg)
+        if err != nil {
+                log.Fatalf("Scan failed: %v\n", err)
+        }
 
-	if cfg.Verbose {
-		log.Println("Scan completed.")
-	}
+        if cfg.Verbose {
+                log.Println("Scan completed.")
+        }
 }
 
 func printHelp() {
-	printBanner()
-	fmt.Printf(`
+        printBanner()
+        fmt.Printf(`
 Usage:
   tachyon --target <url> [options]
   tachyon --web [--bind <addr>] [--port <n>] [--web-token <tok>]
@@ -249,6 +249,29 @@ Authentication (Global):
   --bearer-token <token>      Sets Authorization: Bearer <token>
   --auth-required             Fail fast when no auth header/cookie is configured
 
+Form-Based Login (Auto-Auth):
+  Tachyon can POST credentials to a login form before scanning and
+  transparently re-authenticate on session expiry (401 or redirect-to-login).
+
+  --login-url <url>           URL of the login form endpoint (required to enable)
+  --login-user <user>         Username / login credential
+  --login-pass <pass>         Password / login credential
+  --user <user>               Alias for --login-user
+  --pass <pass>               Alias for --login-pass
+  --login-user-field <name>   Form field name for username (default: username)
+  --login-pass-field <name>   Form field name for password (default: password)
+  --relogin-every <n>         Proactively re-authenticate every N requests.
+                              0 = reactive only (re-auth on 401/redirect).
+
+Scope:
+  --scope <file>              Path to a YAML scope file declaring in_scope /
+                              out_of_scope / authenticated_params /
+                              auth_required_paths. Omit for no restrictions.
+
+Network:
+  --useragent <string>        Override the default User-Agent header
+  --useproxy <url>            Route all requests through an HTTP/HTTPS proxy
+
 Web UI Options:
   --web                    Launch browser-based UI instead of CLI scan
   --bind <addr>            Web UI bind address (default: 127.0.0.1; use 0.0.0.0 only if firewalled)
@@ -284,62 +307,62 @@ Legacy Alias Support (selected options):
 // finish sooner because not every budget slot is spent, but this gives
 // operators a ceiling they can plan around.
 func estimateScanDuration(cfg config.RuntimeConfig) string {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	est := timeout
-	if cfg.MaxRequests > 0 && cfg.RPS > 0 {
-		byBudget := time.Duration(float64(cfg.MaxRequests)/cfg.RPS) * time.Second
-		if byBudget > 0 && byBudget < est {
-			est = byBudget
-		}
-	}
-	return formatDurationShort(est) + " (upper bound)"
+        timeout := cfg.Timeout
+        if timeout <= 0 {
+                timeout = 30 * time.Second
+        }
+        est := timeout
+        if cfg.MaxRequests > 0 && cfg.RPS > 0 {
+                byBudget := time.Duration(float64(cfg.MaxRequests)/cfg.RPS) * time.Second
+                if byBudget > 0 && byBudget < est {
+                        est = byBudget
+                }
+        }
+        return formatDurationShort(est) + " (upper bound)"
 }
 
 // formatDurationShort renders a duration as "Ns" / "Nm Ms" / "Nh Mm",
 // rounded to whole seconds. Kept compact so it fits on one line of
 // the startup block.
 func formatDurationShort(d time.Duration) string {
-	if d < time.Second {
-		return "<1s"
-	}
-	secs := int(d.Round(time.Second).Seconds())
-	h := secs / 3600
-	m := (secs % 3600) / 60
-	s := secs % 60
-	switch {
-	case h > 0 && m > 0:
-		return fmt.Sprintf("%dh %dm", h, m)
-	case h > 0:
-		return fmt.Sprintf("%dh", h)
-	case m > 0 && s > 0:
-		return fmt.Sprintf("%dm %ds", m, s)
-	case m > 0:
-		return fmt.Sprintf("%dm", m)
-	default:
-		return fmt.Sprintf("%ds", s)
-	}
+        if d < time.Second {
+                return "<1s"
+        }
+        secs := int(d.Round(time.Second).Seconds())
+        h := secs / 3600
+        m := (secs % 3600) / 60
+        s := secs % 60
+        switch {
+        case h > 0 && m > 0:
+                return fmt.Sprintf("%dh %dm", h, m)
+        case h > 0:
+                return fmt.Sprintf("%dh", h)
+        case m > 0 && s > 0:
+                return fmt.Sprintf("%dm %ds", m, s)
+        case m > 0:
+                return fmt.Sprintf("%dm", m)
+        default:
+                return fmt.Sprintf("%ds", s)
+        }
 }
 
 func printPluginList() {
-	fmt.Println("Built-in checks:")
-	fmt.Println("  H-001/H-002  Header fingerprint checks")
-	fmt.Println("  V-*          Version audit checks")
-	fmt.Println("  C-001        Crawl seed extraction")
-	fmt.Println("  D-001        Path discovery")
-	fmt.Println("  G-001        Git exposure")
-	fmt.Println("  S-001        SQL injection (error + differential)")
-	fmt.Println("  S-002        Blind SQL injection (time-based)        [-A only]")
-	fmt.Println("  X-001/X-010  XSS/reflection checks")
-	fmt.Println("  T-001        Path traversal / LFI")
-	fmt.Println("  R-001        Open redirect")
-	fmt.Println("  I-001        Server-side template injection (SSTI)")
-	fmt.Println("  C-002        OS command injection (time-based)       [-A only]")
-	fmt.Println("  E-001        Searchsploit enrichment")
-	fmt.Println("")
-	fmt.Println("Custom checks:")
-	fmt.Println("  Use --signatures to load YAML checks/templates.")
-	fmt.Println("  Nuclei-template compatibility: see docs/NUCLEI_COMPAT.md")
+        fmt.Println("Built-in checks:")
+        fmt.Println("  H-001/H-002  Header fingerprint checks")
+        fmt.Println("  V-*          Version audit checks")
+        fmt.Println("  C-001        Crawl seed extraction")
+        fmt.Println("  D-001        Path discovery")
+        fmt.Println("  G-001        Git exposure")
+        fmt.Println("  S-001        SQL injection (error + differential)")
+        fmt.Println("  S-002        Blind SQL injection (time-based)        [-A only]")
+        fmt.Println("  X-001/X-010  XSS/reflection checks")
+        fmt.Println("  T-001        Path traversal / LFI")
+        fmt.Println("  R-001        Open redirect")
+        fmt.Println("  I-001        Server-side template injection (SSTI)")
+        fmt.Println("  C-002        OS command injection (time-based)       [-A only]")
+        fmt.Println("  E-001        Searchsploit enrichment")
+        fmt.Println("")
+        fmt.Println("Custom checks:")
+        fmt.Println("  Use --signatures to load YAML checks/templates.")
+        fmt.Println("  Nuclei-template compatibility: see docs/NUCLEI_COMPAT.md")
 }
