@@ -118,6 +118,21 @@ type RuntimeConfig struct {
 	//   4  full     (depth=999, pages=10000) — same-host exhaustive
 	// Settable via --crawl1/--crawl2/--crawl3/--crawl4.
 	CrawlLevel int
+
+	// OOB (Out-of-Band) interaction detection.
+	//   OOB        enables callback injection and correlation.
+	//   OOBDomain  wildcard domain a caller-supplied provider owns;
+	//              only surfaced to checks/logs for context, the
+	//              real minting lives in the oob.Provider.
+	//   OOBGrace   how long after Phase 3 to keep polling for late
+	//              callbacks before reporting results. Defaults to
+	//              10s when unset.
+	// Tachyon does not embed any OOB backend. To enable real
+	// callbacks, callers must inject an oob.Provider implementation
+	// — see internal/oob for the Provider interface.
+	OOB        bool
+	OOBDomain  string
+	OOBGrace   time.Duration
 }
 
 type stringList []string
@@ -180,6 +195,12 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "")
 	fs.StringVar(&cfg.ScopeFile, "scope", "", "")
+
+	// OOB controls
+	var oobGraceRaw string
+	fs.BoolVar(&cfg.OOB, "oob", false, "")
+	fs.StringVar(&cfg.OOBDomain, "oob-domain", "", "")
+	fs.StringVar(&oobGraceRaw, "oob-grace", "10s", "")
 
 	// Form-based login flags. --user / --pass are convenience aliases.
 	fs.StringVar(&cfg.LoginURL, "login-url", "", "")
@@ -297,6 +318,18 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		}
 		cfg.Timeout = md
 		cfg.MaxTimeRaw = maxtimeRaw
+	}
+
+	// OOB grace period parsing.
+	if strings.TrimSpace(oobGraceRaw) != "" {
+		gd, err := parseDurationCompat(oobGraceRaw)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid oob-grace: %w", err)
+		}
+		cfg.OOBGrace = gd
+	}
+	if cfg.OOBGrace <= 0 {
+		cfg.OOBGrace = 10 * time.Second
 	}
 
 	// Output format/path mapping.

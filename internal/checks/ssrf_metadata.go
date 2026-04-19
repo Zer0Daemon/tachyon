@@ -34,6 +34,7 @@ import (
 
 	"github.com/Zer0Daemon/tachyon/internal/engine"
 	"github.com/Zer0Daemon/tachyon/internal/httpx"
+	"github.com/Zer0Daemon/tachyon/internal/oob"
 	"github.com/Zer0Daemon/tachyon/types"
 )
 
@@ -71,6 +72,37 @@ var metadataProbes = []metadataProbe{
 		[]string{"instance-id", "region-id", "zone-id"}},
 }
 
+// fireOOB injects http://<oob-domain>/ into each candidate fetcher param
+// and fires a single GET. If the backend fetcher resolves our URL, the
+// OOB provider sees a DNS or HTTP interaction and the scanner raises
+// OOB-001 asynchronously.
+func (s *SSRFMetadata) fireOOB(ctx context.Context, client *httpx.Client, base *url.URL, params []string) {
+	provider := client.OOB()
+	if provider == nil || !provider.Enabled() {
+		return
+	}
+	for _, param := range params {
+		if ctx.Err() != nil {
+			return
+		}
+		payload, ok := oob.MintFor(provider, oob.Context{
+			CheckID: "SS-001",
+			URL:     base.String(),
+			Method:  http.MethodGet,
+			Param:   param,
+		})
+		if !ok {
+			return
+		}
+		u := *base
+		q := u.Query()
+		q.Set(param, payload.URL)
+		q.Set("_tachyon", randomHex(6))
+		u.RawQuery = q.Encode()
+		_, _ = client.Get(ctx, u.String())
+	}
+}
+
 func paramSuggestsFetcher(name string) bool {
 	lower := strings.ToLower(name)
 	for _, hint := range []string{
@@ -104,6 +136,12 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 		}
 	}
 	params = append(params, trailing...)
+
+	// Fire OOB probes first. A server-side fetcher that refuses to resolve
+	// 169.254.169.254 (e.g. because the metadata IP is firewalled) still
+	// resolves arbitrary public domains — that alone is SSRF and the OOB
+	// callback proves it.
+	s.fireOOB(ctx, client, base, params)
 
 	var findings []types.Finding
 	for _, param := range params {

@@ -266,6 +266,26 @@ var refsByID = map[string]Info{
 			{Source: "portswigger", URL: "https://portswigger.net/web-security/jwt", Title: "PortSwigger Academy — JWT attacks"},
 		},
 	},
+	"OOB-001": {
+		Impact: "An out-of-band interaction confirms that attacker-controlled " +
+			"input reached a network-egress primitive — a shell, an HTTP " +
+			"fetcher, a SQL driver, or a template engine — and caused the " +
+			"application to initiate an outbound DNS or HTTP request to a " +
+			"host the attacker controls. This is a high-confidence signal: " +
+			"the callback couldn't happen without code execution or a " +
+			"server-side fetch, neither of which the application intended. " +
+			"Any finding here should be treated as a confirmed exploitable " +
+			"bug in the originating check family (SSRF, SSTI, command " +
+			"injection, SQLi, or blind XSS).",
+		CVSSBase:    9.1,
+		Remediation: "Trace the originating check (recorded in the finding's notes) to the vulnerable parameter and payload. Patch the underlying injection by parameterising queries, escaping template contexts, dropping shell concatenation, and validating fetcher URLs against an allow-list. As a defence-in-depth measure, restrict outbound network egress from the application server to explicitly approved destinations — a deny-by-default egress policy neutralises the callback channel this finding relied on.",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-918", URL: "https://cwe.mitre.org/data/definitions/918.html", Title: "CWE-918 — SSRF"},
+			{Source: "cwe", ID: "CWE-78", URL: "https://cwe.mitre.org/data/definitions/78.html", Title: "CWE-78 — OS Command Injection"},
+			{Source: "portswigger", URL: "https://portswigger.net/burp/documentation/collaborator", Title: "PortSwigger — Burp Collaborator (OOB technique reference)"},
+			{Source: "owasp", ID: "A10:2021", URL: "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/", Title: "OWASP Top 10 — SSRF"},
+		},
+	},
 	"SS-001": {
 		Impact: "SSRF to cloud instance metadata yields IAM credentials for " +
 			"the compute role the app runs under. Those credentials can be " +

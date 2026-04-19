@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/Zer0Daemon/tachyon/internal/oob"
 )
 
 type Options struct {
@@ -53,6 +55,13 @@ type Options struct {
 	// ReloginEvery forces a proactive re-auth every N requests. 0
 	// disables proactive re-auth; reactive detection still runs.
 	ReloginEvery int64
+
+	// OOB is an optional Out-of-Band interaction provider. Checks
+	// read it via Client.OOB() and mint callback payloads through
+	// oob.MintFor(). A nil value (or the noop provider) disables
+	// OOB injection — checks then run without callbacks, which is
+	// the default.
+	OOB oob.Provider
 }
 
 type Client struct {
@@ -65,7 +74,13 @@ type Client struct {
 	reauth       *reauthenticator
 	reloginEvery int64
 	reqCounter   atomic.Uint64
+	oobProvider  oob.Provider
 }
+
+// OOB returns the configured Out-of-Band provider, or nil if none
+// was supplied. Checks should guard with oob.MintFor() to stay
+// nil-safe without a per-call branch.
+func (c *Client) OOB() oob.Provider { return c.oobProvider }
 
 func New(opts Options) (*Client, error) {
 	if opts.Timeout <= 0 {
@@ -148,10 +163,11 @@ func New(opts Options) (*Client, error) {
 	}
 
 	c := &Client{
-		httpClient: client,
-		maxBody:    opts.MaxBodyBytes,
-		userAgent:  opts.UserAgent,
-		headers:    opts.Headers,
+		httpClient:  client,
+		maxBody:     opts.MaxBodyBytes,
+		userAgent:   opts.UserAgent,
+		headers:     opts.Headers,
+		oobProvider: opts.OOB,
 	}
 	if c.userAgent == "" {
 		c.userAgent = "TachyonScanner/1.0"
