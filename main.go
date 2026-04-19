@@ -181,7 +181,16 @@ Core Options:
                              pentest-html  client-deliverable HTML report (print-ready)
   --output-format <fmt>    Dual-output: keep the terminal UI on stdout AND
                            silently write a formatted report to disk.
-                           Accepts the same formats as --output (e.g. json).
+                           Supported formats (same set as --output):
+                             text          human-readable terminal output
+                             json          machine-readable findings
+                             xml / csv     interop formats
+                             sarif         code-scanning platforms (GitHub, etc.)
+                             html          analyst dashboard
+                             pentest-md    client-deliverable Markdown report
+                             pentest-html  client-deliverable HTML report (print-ready)
+                           If omitted, the format is inferred from the
+                           --output-file extension (defaults to text).
   --output-file <path>     Destination for the dual-output report. Defaults
                            to ./tachyon-report.<ext> in the current directory;
                            a trailing-slash directory is also accepted.
@@ -196,23 +205,27 @@ Profiles:
                     Use for: fragile production, bug-bounty first pass,
                     rate-limited APIs.
                     Defaults: 5 threads · 2 rps · 500 requests · 5m
+                    Email:    on (passive regex, no extra requests)
 
   -P  polite        Active checks, conservative rate. No time-based probes.
                     Use for: authorized assessments on shared staging,
                     agreed-rate engagements.
                     Defaults: 15 threads · 8 rps · 2k requests · 5m
                     Checks:   S-001 + XSS + T-001 + R-001 + I-001
+                    Email:    off (minimize PII collection; --email to enable)
 
   -N  normal        Balanced everyday scanning (default).
                     Use for: routine sweeps on targets you control.
                     Defaults: 50 threads · 30 rps · 10k requests · 10m
                     Checks:   same as polite
+                    Email:    on
 
   -A  aggressive    All checks, high concurrency, searchsploit enabled.
                     Use for: CTFs, internal authorized tests, CI against
                     disposable targets.
                     Defaults: 150 threads · 100 rps · 100k requests · 15m
                     Checks:   all of normal + S-002 blind SQLi + C-002 cmd injection
+                    Email:    on
 
   Legacy -S is accepted as an alias for -X stealth.
   Explicit --threads / --rps / --max-requests / --timeout override
@@ -237,9 +250,24 @@ Crawler:
 
 Detection Extensions:
   --signatures <paths>     Comma-separated signature pack paths (file/dir/glob)
-  --discovery-db <paths>   Extra discovery path corpus (file/dir/glob, comma-separated)
+  --wordlist <paths>       Path corpus for D-001 path discovery (comma-separated
+                           file/dir/glob). Hits drive a recursive D-001 -> C-001
+                           loop: every 200/3xx becomes an extra crawl seed so
+                           the crawler walks the discovered subtree (e.g.
+                           /admin/) for further endpoints. Also probes for
+                           sensitive files (.git, .env, .DS_Store, web.config).
+  --discovery-db <paths>   Alias for --wordlist (kept for back-compat).
   --searchsploit           Enrich findings with local searchsploit (enabled by default)
   --no-searchsploit        Disable searchsploit enrichment for this run
+  --email                  Force-enable the crawler's email harvester
+                           (regex-scrapes HTML + JS bundles the crawler
+                           already fetched; zero extra HTTP cost).
+                           Emitted as C-003 findings and listed in a
+                           dedicated "HARVESTED EMAILS" section.
+  --no-email               Disable the email harvester for this run.
+                           Profile defaults: stealth=on, polite=off,
+                           normal=on, aggressive=on. Explicit flag wins;
+                           --no-email wins over --email if both are set.
 
 Authentication (Global):
   --auth-profile <name|path>  Reusable auth profile (builtin: api,browser-session or json/yaml file)
@@ -351,6 +379,7 @@ func printPluginList() {
         fmt.Println("  H-001/H-002  Header fingerprint checks")
         fmt.Println("  V-*          Version audit checks")
         fmt.Println("  C-001        Crawl seed extraction")
+        fmt.Println("  C-003        Email harvest (regex-scraped from crawled HTML / JS)")
         fmt.Println("  D-001        Path discovery")
         fmt.Println("  G-001        Git exposure")
         fmt.Println("  S-001        SQL injection (error + differential)")

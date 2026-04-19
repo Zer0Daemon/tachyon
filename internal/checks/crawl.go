@@ -21,6 +21,10 @@ import (
 type CrawlSeeds struct {
 	MaxDepth int
 	MaxPages int
+	// EmailHarvest enables the regex-based email scraper that runs
+	// over already-fetched HTML/JS bundles. Off by default so existing
+	// callers get the original crawler behavior.
+	EmailHarvest bool
 }
 
 func NewCrawlSeeds() *CrawlSeeds {
@@ -63,6 +67,11 @@ var methodLike = regexp.MustCompile(`(?i)method\s*=\s*["']([^"']+)["']`)
 var inputNameLike = regexp.MustCompile(`(?i)<(?:input|textarea|select)[^>]*name\s*=\s*["']([^"']+)["']`)
 var endpointLike = regexp.MustCompile(`(?i)(/rest/[^"'\\s<>]+|/api/[^"'\\s<>]+|/graphql\\b|/swagger\\.json\\b|/openapi\\.json\\b)`)
 
+// emailLike is deliberately permissive — we post-filter matches through
+// looksLikeEmail to drop asset filenames like sprite@2x.png that slip past
+// a naive regex.
+var emailLike = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+
 func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
 	base, err := url.Parse(ep.URL)
 	if err != nil {
@@ -82,6 +91,32 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		}
 		seenEndpoints[s] = struct{}{}
 		discovered = append(discovered, engine.Endpoint{URL: s})
+	}
+
+	emails := map[string]string{} // email -> first URL it was seen on
+	addEmail := func(raw, source string) {
+		if !c.EmailHarvest {
+			return
+		}
+		e := strings.ToLower(strings.TrimSpace(raw))
+		e = strings.TrimPrefix(e, "mailto:")
+		if i := strings.IndexAny(e, "?#"); i >= 0 {
+			e = e[:i]
+		}
+		if !looksLikeEmail(e) {
+			return
+		}
+		if _, ok := emails[e]; !ok {
+			emails[e] = source
+		}
+	}
+	scanForEmails := func(body, source string) {
+		if !c.EmailHarvest {
+			return
+		}
+		for _, m := range emailLike.FindAllString(body, -1) {
+			addEmail(m, source)
+		}
 	}
 
 	type queueItem struct {
@@ -120,13 +155,19 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			continue
 		}
 
+		scanForEmails(body, item.u)
+
 		// href/src extraction
 		for _, m := range hrefLike.FindAllStringSubmatch(body, -1) {
 			if len(m) < 3 {
 				continue
 			}
 			raw := strings.TrimSpace(m[2])
-			if raw == "" || strings.HasPrefix(raw, "javascript:") || strings.HasPrefix(raw, "mailto:") {
+			if raw == "" || strings.HasPrefix(raw, "javascript:") {
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(raw), "mailto:") {
+				addEmail(raw, item.u)
 				continue
 			}
 			u, err := url.Parse(raw)
@@ -187,6 +228,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			continue
 		}
 		body := string(rsp.Body)
+		scanForEmails(body, jsURL)
 		for _, hit := range endpointLike.FindAllString(body, -1) {
 			rel, err := url.Parse(hit)
 			if err != nil {
@@ -233,17 +275,92 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		}
 	}
 
-	if len(discovered) == 0 {
+	findings := make([]types.Finding, 0, 2)
+	if len(discovered) > 0 {
+		sort.Slice(discovered, func(i, j int) bool { return discovered[i].URL < discovered[j].URL })
+		findings = append(findings, types.Finding{
+			VulnerabilityID: "C-001",
+			Severity:        "INFO",
+			Description:     fmt.Sprintf("Crawl extracted additional endpoints (pages=%d depth=%d)", pagesVisited, maxDepth),
+			Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
+			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "seed-extraction"},
+		})
+	}
+
+	if len(emails) > 0 {
+		addrs := make([]string, 0, len(emails))
+		for e := range emails {
+			addrs = append(addrs, e)
+		}
+		sort.Strings(addrs)
+		evidence := make([]types.Evidence, 0, len(addrs))
+		for _, e := range addrs {
+			evidence = append(evidence, types.Evidence{
+				Title:   e,
+				URL:     emails[e],
+				Snippet: e,
+				Notes:   "first seen on " + emails[e],
+			})
+		}
+		findings = append(findings, types.Finding{
+			VulnerabilityID: "C-003",
+			Severity:        "INFO",
+			Description:     fmt.Sprintf("Harvested %d email address%s from crawled content", len(addrs), pluralS(len(addrs))),
+			Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
+			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "regex-scrape"},
+			Evidence:        evidence,
+		})
+	}
+
+	if len(findings) == 0 && len(discovered) == 0 {
 		return nil, nil, nil
 	}
-	sort.Slice(discovered, func(i, j int) bool { return discovered[i].URL < discovered[j].URL })
-	return []types.Finding{{
-		VulnerabilityID: "C-001",
-		Severity:        "INFO",
-		Description:     fmt.Sprintf("Crawl extracted additional endpoints (pages=%d depth=%d)", pagesVisited, maxDepth),
-		Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
-		Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "seed-extraction"},
-	}}, discovered, nil
+	return findings, discovered, nil
+}
+
+// looksLikeEmail post-filters permissive regex matches. Rejects strings that
+// look like versioned asset filenames (foo@2x.png), malformed addresses, and
+// common non-email shapes that the regex happens to match.
+func looksLikeEmail(e string) bool {
+	at := strings.IndexByte(e, '@')
+	if at <= 0 || at == len(e)-1 {
+		return false
+	}
+	if strings.IndexByte(e[at+1:], '@') >= 0 {
+		return false
+	}
+	local, domain := e[:at], e[at+1:]
+	if local == "" || domain == "" {
+		return false
+	}
+	dot := strings.LastIndexByte(domain, '.')
+	if dot <= 0 || dot == len(domain)-1 {
+		return false
+	}
+	tld := strings.ToLower(domain[dot+1:])
+	if len(tld) < 2 {
+		return false
+	}
+	for _, c := range tld {
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	switch tld {
+	case "png", "jpg", "jpeg", "gif", "svg", "webp", "ico",
+		"css", "js", "mjs", "map",
+		"woff", "woff2", "ttf", "eot", "otf",
+		"mp4", "webm", "mp3", "wav":
+		return false
+	}
+	return true
+}
+
+func pluralS(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "es"
 }
 
 func sameHost(a, b *url.URL) bool {

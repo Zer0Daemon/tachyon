@@ -192,15 +192,58 @@ if [[ -f "$SOURCE_DIR/examples/scope-example.yaml" ]]; then
 fi
 
 # ---- searchsploit ----
+#
+# Locate the Exploit-DB CSV/files directory. This is the most reliable signal
+# that the DB is populated — `searchsploit -u` exit codes and output formats
+# vary across Kali/Debian versions and the new Python rewrite.
+find_exploitdb_dir() {
+    local candidates=(
+        /usr/share/exploitdb
+        /opt/exploitdb
+        /usr/share/exploit-database
+        "${HOME:-/root}/.exploitdb"
+    )
+    for d in "${candidates[@]}"; do
+        if [[ -f "$d/files_exploits.csv" ]] || [[ -d "$d/exploits" ]]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Returns 0 if the DB looks populated (CSV exists with > 100 lines, or
+# exploits dir has content), 1 otherwise.
+exploitdb_populated() {
+    local dir
+    dir="$(find_exploitdb_dir)" || return 1
+    if [[ -f "$dir/files_exploits.csv" ]] && [[ $(wc -l < "$dir/files_exploits.csv" 2>/dev/null || echo 0) -gt 100 ]]; then
+        return 0
+    fi
+    if [[ -d "$dir/exploits" ]] && [[ -n "$(find "$dir/exploits" -maxdepth 3 -name '*.txt' -o -name '*.py' -o -name '*.rb' 2>/dev/null | head -1)" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 if [[ $SKIP_SEARCHSPLOIT -eq 1 ]]; then
     warn "skipping searchsploit install (--no-searchsploit)"
 elif have searchsploit; then
     ok "searchsploit already installed: $(command -v searchsploit)"
-    log "Syncing Exploit-DB database (searchsploit -u)"
-    if searchsploit -u 2>&1 | tail -5 | sed 's/^/    /'; then
-        ok "database synced"
+    if exploitdb_populated; then
+        ok "Exploit-DB already populated at $(find_exploitdb_dir) — skipping sync"
     else
-        warn "searchsploit -u returned non-zero; you may need to sync manually"
+        log "Syncing Exploit-DB database (searchsploit -u)"
+        # `searchsploit -u` calls apt under the hood on Kali/Debian; held-back
+        # packages cause non-zero exit even when exploitdb itself is current.
+        # Don't trust the exit code — verify by checking the DB after.
+        searchsploit -u 2>&1 | tail -5 | sed 's/^/    /' || true
+        if exploitdb_populated; then
+            ok "database synced"
+        else
+            warn "Exploit-DB still not populated after searchsploit -u"
+            warn "try: sudo apt install --reinstall exploitdb"
+        fi
     fi
 else
     log "Installing exploitdb package (provides searchsploit)"
@@ -210,19 +253,15 @@ else
     }
     if [[ $SKIP_SEARCHSPLOIT -eq 0 ]]; then
         ok "installed searchsploit"
-        log "Syncing Exploit-DB database (first sync, ~2 min)"
-        searchsploit -u 2>&1 | tail -5 | sed 's/^/    /' || warn "initial sync failed — run \`searchsploit -u\` later"
-        ok "searchsploit ready"
-    fi
-fi
-
-# Verify searchsploit end-to-end by running a sanity query.
-if [[ $SKIP_SEARCHSPLOIT -eq 0 ]] && have searchsploit; then
-    if searchsploit apache 2.4 2>/dev/null | head -1 | grep -q '\-\-\-'; then
-        ok "searchsploit sanity check passed"
-    else
-        warn "searchsploit installed but sanity check returned no hits — DB may be empty"
-        warn "run: searchsploit -u"
+        if ! exploitdb_populated; then
+            log "Syncing Exploit-DB database (first sync, ~2 min)"
+            searchsploit -u 2>&1 | tail -5 | sed 's/^/    /' || true
+        fi
+        if exploitdb_populated; then
+            ok "searchsploit ready (DB at $(find_exploitdb_dir))"
+        else
+            warn "searchsploit installed but DB not populated — run: sudo searchsploit -u"
+        fi
     fi
 fi
 

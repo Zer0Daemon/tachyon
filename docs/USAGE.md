@@ -145,7 +145,20 @@ tachyon --target https://example.com --output sarif
 
 ### `--output-format <fmt>` and `--output-file <path>`
 
-**What it does:** Dual-output mode. The terminal UI keeps streaming as normal **and** a formatted report is silently written to a file at the same time. `--output-format` sets the report format; `--output-file` sets where to write it. If you omit `--output-file`, it defaults to `./tachyon-report.<ext>`. If you omit `--output-format`, the format is inferred from the file extension.
+**What it does:** Dual-output mode. The terminal UI keeps streaming as normal **and** a formatted report is silently written to a file at the same time. `--output-format` sets the report format; `--output-file` sets where to write it. If you omit `--output-file`, it defaults to `./tachyon-report.<ext>`. If you omit `--output-format`, the format is inferred from the file extension (falling back to `text`).
+
+**Supported formats (same set as `--output`):**
+
+| Format | Description |
+|---|---|
+| `text` | Human-readable terminal output |
+| `json` | Machine-readable findings (one JSON object) |
+| `xml` | Interop format for legacy tooling |
+| `csv` | Spreadsheet-compatible findings export |
+| `sarif` | SARIF 2.1 — GitHub Code Scanning, VS Code, Azure DevOps |
+| `html` | Interactive analyst dashboard (self-contained HTML) |
+| `pentest-md` | Client-deliverable Markdown report |
+| `pentest-html` | Client-deliverable, print-ready HTML report |
 
 **Use case:** You want real-time visibility in your terminal during a long scan AND a saved report at the end — without running the scan twice.
 
@@ -425,17 +438,33 @@ tachyon --target https://example.com --signatures ./corp-checks.yaml,./cve-2024/
 
 ---
 
-### `--discovery-db <paths>`
+### `--wordlist <paths>` (and `--discovery-db <paths>`)
 
-**What it does:** Supplements the built-in path discovery wordlist with additional path corpus files. Accepts comma-separated file paths, directory paths, or glob patterns. Useful for expanding the D-001 discovery check.
+**What it does:** Supplements the built-in path discovery wordlist with additional path corpus files. Accepts comma-separated file paths, directory paths, or glob patterns. Plain wordlists (one path per line) and Nikto-style DB lines are both supported. `--discovery-db` is the legacy name for the same flag — use whichever you prefer.
 
-**Use case:** Custom admin path lists, framework-specific hidden directories, or organization-specific path knowledge.
+This wordlist drives the **recursive discovery loop**:
+
+1. **D-001 fuzzes the wordlist first.** The combined wordlist (built-in `GlobalPaths` + everything you load via `--wordlist`) is requested against the seed.
+2. **200/3xx hits are fed back into the C-001 crawler.** Every newly discovered path (e.g. `/admin/`, `/backup/`, `/api/`) becomes an additional crawl seed.
+3. **The crawler explores each new subtree.** Pages, forms, JS endpoints, and API routes that were not reachable from the homepage are now in scope.
+
+The built-in wordlist also seeds sensitive-file probes (`.git/HEAD`, `.git/config`, `.env`, `.env.local`, `.DS_Store`, `.svn/entries`, `web.config`, `wp-config.php.bak`, `server-status`, etc.), so D-001 doubles as a forced-browse plus sensitive-file probe.
+
+The full list of discovered paths is printed at the **top of the text report**, before the SUMMARY block, so you can see the attack surface up front.
+
+**Use case:** Custom admin path lists, framework-specific hidden directories, organization-specific path knowledge, or pulling in standard wordlists like SecLists.
 
 ```bash
-tachyon --target https://example.com --discovery-db ./wordlists/admin-paths.txt
+# Single wordlist (recursive D-001 -> C-001 loop kicks in automatically)
+tachyon --target https://example.com --wordlist ./wordlist/wordlist.txt
 
-# Multiple wordlists
-tachyon --target https://example.com --discovery-db ./wordlists/common.txt,./wordlists/api-endpoints.txt
+# Multiple wordlists / a directory of wordlists / globs
+tachyon --target https://example.com --wordlist ./wordlists/common.txt,./wordlists/api-endpoints.txt
+tachyon --target https://example.com --wordlist ./wordlists/
+tachyon --target https://example.com --wordlist './seclists/Discovery/Web-Content/*.txt'
+
+# Legacy alias — same behaviour
+tachyon --target https://example.com --discovery-db ./wordlists/admin-paths.txt
 ```
 
 ---
@@ -814,8 +843,8 @@ Run `tachyon --list-plugins` to see the full list. Here is what each check does:
 |---|---|---|
 | H-001 / H-002 | Header Fingerprint | Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP, etc.), and information leakage. |
 | V-* | Version Audit | Compares detected software versions (web server, frameworks, libraries) against a known-vulnerable version database. Flags outdated software. |
-| C-001 | Crawl Seed Extraction | Extracts links, form actions, JS-referenced endpoints, and API paths from the target to feed into active checks. Not a vulnerability check itself — it builds the attack surface. |
-| D-001 | Path Discovery | Brute-forces common paths and filenames (admin panels, backup files, config files, `.git`, etc.) against the target using the built-in wordlist plus any `--discovery-db` additions. |
+| C-001 | Crawl Seed Extraction | Extracts links, form actions, JS-referenced endpoints, and API paths from the target to feed into active checks. Receives every D-001 hit as an additional seed so it walks discovered subtrees (e.g. `/admin/`) that aren't linked from the homepage. Not a vulnerability check itself — it builds the attack surface. |
+| D-001 | Path Discovery | Brute-forces common paths, sensitive files, and VCS metadata (`.git/HEAD`, `.env`, `.DS_Store`, `web.config`, etc.) against the target using the built-in wordlist plus any `--wordlist` / `--discovery-db` additions. Hits are recursively fed back into C-001. |
 | G-001 | Git Exposure | Checks whether `.git/` is publicly accessible, allowing source code and history to be downloaded. |
 | S-001 | SQL Injection | Tests discovered parameters for SQL injection using error-based and differential (boolean) techniques. Covers GET/POST parameters and common injection points. |
 | S-002 | Blind SQL Injection | Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. Aggressive profile only (`-A`). |
@@ -937,7 +966,7 @@ tachyon --target https://example.com \
   -N \
   --scope ./bounty-scope.yaml \
   --signatures ./cve-2024-checks/ \
-  --discovery-db ./wordlists/api-routes.txt \
+  --wordlist ./wordlists/api-routes.txt \
   --no-searchsploit \
   --output json \
   --output-file findings.json

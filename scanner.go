@@ -45,6 +45,8 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         ctx, cancel := context.WithTimeout(ctx, timeout)
         defer cancel()
 
+        scanStart := time.Now()
+
         results := types.Results{
                 ScanTarget: cfg.Target,
                 RunDate:    time.Now().Format(time.RFC1123),
@@ -103,7 +105,18 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 }
         }
 
-        // --- PHASE 1: RECON & DISCOVERY ---
+        // --- PHASE 1: RECON & DISCOVERY (recursive) ---
+        //
+        // Two-step loop so the crawler sees what the wordlist finds:
+        //
+        //   1A. D-001 fuzzes the wordlist (--wordlist / --discovery-db) +
+        //       built-in GlobalPaths against the seed. Any 200/3xx counts
+        //       as a discovered path (e.g. /admin/, /backup/, /.env).
+        //   1B. Each newly-found path is fed back to the C-001 crawler as
+        //       an additional seed, so it walks the subtree it couldn't
+        //       see from the homepage. Per-host recon (WAF, header fp,
+        //       version audit, git exposure) still runs on the base seed
+        //       only — those are host-level, not per-path.
         if cfg.Verbose {
                 log.Println("Phase 1: Recon and discovery")
         }
@@ -111,12 +124,38 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         if cfg.Verbose {
                 log.Printf("Crawl level: %d (%s)", crawlLevel, describeCrawlLevel(crawlLevel))
         }
-        reconChecks := []engine.Check{
+
+        // PHASE 1A — wordlist path discovery first.
+        discoveryChecks := filterChecksByPluginSelection(
+                []engine.Check{checks.NewDiscovery(extraDiscoveryPaths)},
+                cfg.Plugins,
+        )
+        phase1a, _ := eng.RunPhase(ctx, discoveryChecks, []engine.Endpoint{seed})
+        results.Findings = append(results.Findings, phase1a.Findings...)
+
+        // Funnel D-001 hits back into the crawler as extra seeds.
+        crawlSeeds := []engine.Endpoint{seed}
+        for _, ep := range phase1a.Discovered {
+                if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
+                        continue
+                }
+                added, isNew := store.Add(ep.URL)
+                if isNew && added.URL != seed.URL {
+                        crawlSeeds = append(crawlSeeds, added)
+                }
+        }
+        if cfg.Verbose {
+                log.Printf("Phase 1A: %d wordlist hit%s feeding %d crawl seed%s",
+                        len(phase1a.Discovered), plural(len(phase1a.Discovered)),
+                        len(crawlSeeds), plural(len(crawlSeeds)))
+        }
+
+        // PHASE 1B — crawler recurses from every discovered path; per-host
+        // recon checks run once against the base seed only.
+        hostChecks := []engine.Check{
                 checks.NewWAFDetection(),
                 checks.NewHeaderFingerprint(),
                 checks.NewVersionAudit(),
-                checks.NewCrawlSeedsWithLevel(crawlLevel),
-                checks.NewDiscovery(extraDiscoveryPaths),
                 checks.NewGitExposure(),
         }
         if strings.TrimSpace(cfg.Signatures) != "" {
@@ -125,13 +164,28 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 if err != nil {
                         return err
                 }
-                reconChecks = append(reconChecks, plugins...)
+                hostChecks = append(hostChecks, plugins...)
         }
-        reconChecks = filterChecksByPluginSelection(reconChecks, cfg.Plugins)
+        hostChecks = filterChecksByPluginSelection(hostChecks, cfg.Plugins)
+        crawler := checks.NewCrawlSeedsWithLevel(crawlLevel)
+        crawler.EmailHarvest = cfg.EmailHarvest
+        crawlChecks := filterChecksByPluginSelection(
+                []engine.Check{crawler},
+                cfg.Plugins,
+        )
 
-        phase1, _ := eng.RunPhase(ctx, reconChecks, []engine.Endpoint{seed})
-        results.Findings = append(results.Findings, phase1.Findings...)
-        for _, ep := range phase1.Discovered {
+        phase1bHost, _ := eng.RunPhase(ctx, hostChecks, []engine.Endpoint{seed})
+        results.Findings = append(results.Findings, phase1bHost.Findings...)
+        for _, ep := range phase1bHost.Discovered {
+                if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
+                        continue
+                }
+                store.Add(ep.URL)
+        }
+
+        phase1bCrawl, _ := eng.RunPhase(ctx, crawlChecks, crawlSeeds)
+        results.Findings = append(results.Findings, phase1bCrawl.Findings...)
+        for _, ep := range phase1bCrawl.Discovered {
                 if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
                         continue
                 }
@@ -220,6 +274,16 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         if cfg.Verbose {
                 log.Printf("Phase 2 scope: %d endpoint%s found, %d attack-surface endpoint%s checked\n", len(discovered), plural(len(discovered)), len(attackTargets), plural(len(attackTargets)))
         }
+
+        // Replace the static startup estimate with a workload-aware one now
+        // that Phase 1 has resolved the attack surface. Budget = Phase 1
+        // elapsed + Phase 2 projected, clipped to the timeout and the
+        // remaining request budget.
+        dynUB := dynamicUpperBound(len(attackTargets), len(vulnChecks), cfg.RPS, cfg.MaxRequests, timeout, time.Since(scanStart))
+        fmt.Printf("  Est. time %s (refined after discovery: %d endpoint%s × %d check%s)\n\n",
+                formatDurationShort(dynUB),
+                len(attackTargets), plural(len(attackTargets)),
+                len(vulnChecks), plural(len(vulnChecks)))
 
         phase2, _ := eng.RunPhase(ctx, vulnChecks, attackTargets)
         results.Findings = append(results.Findings, phase2.Findings...)
@@ -503,6 +567,18 @@ func printTextReport(w io.Writer, results types.Results) {
         printHeaderField(w, st, "Findings", fmt.Sprintf("%d", total))
         fmt.Fprintf(w, "%s╰──────────────────────────────────────────────────────────────────%s\n", st.bold, st.reset)
 
+        // ---- Discovered Paths (top of report) ----
+        // Surfaces the recursive D-001 → C-001 discovery output up front so
+        // operators see the attack surface before scrolling. Pulls URLs
+        // from any C-/D-prefixed finding (path discovery, crawl seeds).
+        printDiscoveredPaths(w, st, results.Findings)
+
+        // ---- Harvested Emails ----
+        // Emails scraped out of crawled pages and JS bundles (C-003).
+        // Placed alongside discovered paths so operators see recon output
+        // together.
+        printHarvestedEmails(w, st, results.Findings)
+
         // ---- Summary ----
         fmt.Fprintln(w)
         printSectionTitle(w, st, "SUMMARY")
@@ -539,6 +615,88 @@ func printTextReport(w io.Writer, results types.Results) {
 
 func printHeaderField(w io.Writer, st termStyle, label, value string) {
         fmt.Fprintf(w, "%s│%s %s%-10s%s %s\n", st.bold, st.reset, st.dim, label, st.reset, value)
+}
+
+func printDiscoveredPaths(w io.Writer, st termStyle, findings []types.Finding) {
+        seen := map[string]struct{}{}
+        var urls []string
+        for _, f := range findings {
+                if !isDiscoveryFindingID(f.VulnerabilityID) {
+                        continue
+                }
+                u := strings.TrimSpace(f.Request.URL)
+                if u == "" {
+                        for _, ev := range f.Evidence {
+                                if strings.TrimSpace(ev.URL) != "" {
+                                        u = strings.TrimSpace(ev.URL)
+                                        break
+                                }
+                        }
+                }
+                if u == "" {
+                        continue
+                }
+                if _, ok := seen[u]; ok {
+                        continue
+                }
+                seen[u] = struct{}{}
+                urls = append(urls, u)
+        }
+        if len(urls) == 0 {
+                return
+        }
+        sort.Strings(urls)
+
+        fmt.Fprintln(w)
+        printSectionTitle(w, st, fmt.Sprintf("DISCOVERED PATHS (%d)", len(urls)))
+        const cap = 40
+        for i, u := range urls {
+                if i >= cap {
+                        fmt.Fprintf(w, "  %s… %d more hidden (full list under DISCOVERY & RECON)%s\n",
+                                st.dim, len(urls)-cap, st.reset)
+                        break
+                }
+                fmt.Fprintf(w, "  %s↳%s %s\n", st.dim, st.reset, u)
+        }
+}
+
+func printHarvestedEmails(w io.Writer, st termStyle, findings []types.Finding) {
+        seen := map[string]struct{}{}
+        var emails []string
+        for _, f := range findings {
+                if strings.TrimSpace(f.VulnerabilityID) != "C-003" {
+                        continue
+                }
+                for _, ev := range f.Evidence {
+                        e := strings.TrimSpace(ev.Title)
+                        if e == "" {
+                                e = strings.TrimSpace(ev.Snippet)
+                        }
+                        if e == "" {
+                                continue
+                        }
+                        if _, ok := seen[e]; ok {
+                                continue
+                        }
+                        seen[e] = struct{}{}
+                        emails = append(emails, e)
+                }
+        }
+        if len(emails) == 0 {
+                return
+        }
+        sort.Strings(emails)
+
+        fmt.Fprintln(w)
+        printSectionTitle(w, st, fmt.Sprintf("HARVESTED EMAILS (%d)", len(emails)))
+        const cap = 40
+        for i, e := range emails {
+                if i >= cap {
+                        fmt.Fprintf(w, "  %s… %d more hidden%s\n", st.dim, len(emails)-cap, st.reset)
+                        break
+                }
+                fmt.Fprintf(w, "  %s✉%s %s\n", st.dim, st.reset, e)
+        }
 }
 
 func printSectionTitle(w io.Writer, st termStyle, title string) {
@@ -937,6 +1095,38 @@ func capitalize(s string) string {
 // An explicit --crawlN / --crawl-level always wins. Otherwise the
 // default is 2 for most profiles and 4 (exhaustive same-host crawl)
 // for aggressive (-A), so -A targets get full surface coverage.
+// dynamicUpperBound recomputes the scan's upper-bound runtime once Phase 1
+// has resolved the actual attack surface. It replaces the static startup
+// estimate (MaxRequests / RPS) with a workload-aware one:
+//
+//   phase1Elapsed + (attackTargets * checks * avgProbesPerCheck) / RPS
+//
+// bounded by the hard timeout and the remaining request budget. The
+// avgProbesPerCheck constant is a heuristic — error-based SQLi fires many
+// payloads on parameterised endpoints and skips parameterless ones, so real
+// runs land somewhere in the middle of the spread.
+func dynamicUpperBound(attackTargets, checkCount int, rps float64, maxRequests int64, timeout, phase1Elapsed time.Duration) time.Duration {
+        const avgProbesPerCheck = 10
+
+        remaining := timeout - phase1Elapsed
+        if remaining <= 0 {
+                return timeout
+        }
+        if attackTargets <= 0 || checkCount <= 0 || rps <= 0 {
+                return timeout
+        }
+
+        projected := int64(attackTargets) * int64(checkCount) * avgProbesPerCheck
+        if maxRequests > 0 && projected > maxRequests {
+                projected = maxRequests
+        }
+        phase2 := time.Duration(float64(projected)/rps) * time.Second
+        if phase2 > remaining {
+                phase2 = remaining
+        }
+        return phase1Elapsed + phase2
+}
+
 func resolveCrawlLevel(cfg config.RuntimeConfig) int {
         if cfg.CrawlLevel > 0 {
                 return cfg.CrawlLevel

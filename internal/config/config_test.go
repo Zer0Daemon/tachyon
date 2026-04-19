@@ -67,6 +67,19 @@ func TestParseArgs_DiscoveryDB(t *testing.T) {
 	}
 }
 
+func TestParseArgs_WordlistAlias(t *testing.T) {
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--wordlist", "./wordlist/wordlist.txt",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if cfg.DiscoveryDB != "./wordlist/wordlist.txt" {
+		t.Fatalf("--wordlist did not populate DiscoveryDB: %q", cfg.DiscoveryDB)
+	}
+}
+
 func TestParseArgs_ProfileAggressiveAlias(t *testing.T) {
 	cfg, err := ParseArgs([]string{"--target", "http://example.com", "-A"})
 	if err != nil {

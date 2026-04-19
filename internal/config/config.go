@@ -27,6 +27,14 @@ type RuntimeConfig struct {
 	Signatures  string
 	DiscoveryDB string
 	Searchsploit bool
+
+	// EmailHarvest toggles the crawler's regex-based email scraper.
+	// Emails are extracted from already-fetched HTML/JS bundles and
+	// reported as C-003 findings. Zero extra HTTP cost. Profile
+	// defaults live in applyProfileDefaults; --email / --no-email
+	// override.
+	EmailHarvest bool
+
 	Verbose     bool
 	ShowVersion bool
 	ShowHelp    bool
@@ -141,6 +149,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	var profileRaw string
 	var profileAggressive, profileSafe, profileNormal, profilePolite, profileStealth bool
 	var noSearchsploit bool
+	var emailFlag, noEmailFlag bool
 	var addHeaders stringList
 	var authHeaders stringList
 	var optionOverrides stringList
@@ -157,6 +166,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.Int64Var(&cfg.MaxRequests, "max-requests", 0, "")
 	fs.StringVar(&cfg.Signatures, "signatures", "", "")
 	fs.StringVar(&cfg.DiscoveryDB, "discovery-db", "", "")
+	fs.StringVar(&cfg.DiscoveryDB, "wordlist", "", "")
 	fs.StringVar(&cfg.Cookie, "cookie", "", "")
 	fs.StringVar(&cfg.CookieFile, "cookie-file", "", "")
 	fs.StringVar(&cfg.BearerToken, "bearer-token", "", "")
@@ -165,6 +175,8 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.Var(&authHeaders, "auth-header", "")
 	fs.BoolVar(&cfg.Searchsploit, "searchsploit", true, "")
 	fs.BoolVar(&noSearchsploit, "no-searchsploit", false, "")
+	fs.BoolVar(&emailFlag, "email", false, "")
+	fs.BoolVar(&noEmailFlag, "no-email", false, "")
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "")
 	fs.StringVar(&cfg.ScopeFile, "scope", "", "")
@@ -351,6 +363,14 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	if noSearchsploit {
 		cfg.Searchsploit = false
 	}
+	// Explicit --email / --no-email override the profile default.
+	// --no-email wins if both are passed (safer posture).
+	if emailFlag {
+		cfg.EmailHarvest = true
+	}
+	if noEmailFlag {
+		cfg.EmailHarvest = false
+	}
 
 	// Resolve crawl level. Explicit --crawlN wins over --crawl-level;
 	// the highest N wins if multiple short flags are passed. If none
@@ -490,6 +510,9 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		}
 		cfg.FollowRedirects = false
 		cfg.Searchsploit = false
+		// Stealth is passive recon only; email harvest is a free
+		// regex pass over bytes already on the wire, so it's on.
+		cfg.EmailHarvest = true
 	case "polite":
 		if cfg.Threads == 50 {
 			cfg.Threads = 15
@@ -505,6 +528,9 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		}
 		cfg.FollowRedirects = true
 		cfg.Searchsploit = false
+		// Polite minimizes data side-effects; emails off by default
+		// to reduce PII collection on shared-staging engagements.
+		cfg.EmailHarvest = false
 	case "normal", "balanced":
 		if cfg.Threads == 50 {
 			cfg.Threads = 50
@@ -519,6 +545,7 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 			cfg.Timeout = 10 * time.Minute
 		}
 		cfg.FollowRedirects = true
+		cfg.EmailHarvest = true
 	case "aggressive":
 		if cfg.Threads == 50 {
 			cfg.Threads = 150
@@ -534,6 +561,7 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		}
 		cfg.FollowRedirects = true
 		cfg.Searchsploit = true
+		cfg.EmailHarvest = true
 	// ---- legacy name: `safe` now aliases to stealth ----
 	case "safe":
 		cfg.Profile = "stealth"
