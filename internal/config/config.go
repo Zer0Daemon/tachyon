@@ -89,6 +89,18 @@ type RuntimeConfig struct {
 	// Empty means no scope restrictions.
 	ScopeFile string
 
+	// Form-based login. When LoginURL is set, the scanner POSTs
+	// credentials before the scan and transparently re-auths on
+	// session expiry (401 or 3xx-to-login-URL). UserField/PassField
+	// default to "username"/"password". ReloginEvery>0 forces a
+	// proactive re-login every N requests; 0 means reactive only.
+	LoginURL       string
+	LoginUser      string
+	LoginPass      string
+	LoginUserField string
+	LoginPassField string
+	ReloginEvery   int64
+
 	// CrawlLevel controls how aggressively the same-host crawler
 	// walks the target:
 	//   0  unset (falls back to profile default — normal=2, -A=4)
@@ -156,6 +168,16 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "")
 	fs.StringVar(&cfg.ScopeFile, "scope", "", "")
+
+	// Form-based login flags. --user / --pass are convenience aliases.
+	fs.StringVar(&cfg.LoginURL, "login-url", "", "")
+	fs.StringVar(&cfg.LoginUser, "login-user", "", "")
+	fs.StringVar(&cfg.LoginUser, "user", "", "")
+	fs.StringVar(&cfg.LoginPass, "login-pass", "", "")
+	fs.StringVar(&cfg.LoginPass, "pass", "", "")
+	fs.StringVar(&cfg.LoginUserField, "login-user-field", "username", "")
+	fs.StringVar(&cfg.LoginPassField, "login-pass-field", "password", "")
+	fs.Int64Var(&cfg.ReloginEvery, "relogin-every", 0, "")
 
 	// Legacy compatibility aliases/options
 	fs.BoolVar(&cfg.ShowHelp, "Help", false, "")
@@ -410,6 +432,19 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	cfg.AddHeaders = validated
 	if cfg.AuthRequired && !hasAuthHeader(cfg.AddHeaders) {
 		return cfg, errors.New("auth-required is set, but no authentication headers/cookies were configured")
+	}
+
+	// Login flag validation: the trio is all-or-nothing.
+	loginURL := strings.TrimSpace(cfg.LoginURL)
+	loginUser := strings.TrimSpace(cfg.LoginUser)
+	loginPass := strings.TrimSpace(cfg.LoginPass)
+	anyLogin := loginURL != "" || loginUser != "" || loginPass != ""
+	allLogin := loginURL != "" && loginUser != "" && loginPass != ""
+	if anyLogin && !allLogin {
+		return cfg, errors.New("--login-url, --login-user, and --login-pass must be provided together")
+	}
+	if cfg.ReloginEvery < 0 {
+		return cfg, fmt.Errorf("invalid --relogin-every %d (must be >= 0)", cfg.ReloginEvery)
 	}
 
 	// Host normalization.

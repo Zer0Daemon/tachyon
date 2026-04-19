@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
-	"net/http/cookiejar"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,15 +36,35 @@ type Options struct {
 	ForceIPv4      bool
 	ForceIPv6      bool
 	DisableCookies bool
+
+	// BaseURL is the origin the cookie jar is seeded against. When the
+	// caller supplies a "Cookie" entry in Headers, each cookie is parsed
+	// and stored in the jar for this origin; the raw header is then
+	// dropped so the jar (and any Set-Cookie rotations from the server)
+	// becomes the single source of truth for subsequent requests.
+	BaseURL string
+
+	// Login, when non-nil, enables form-based re-auth. The scanner must
+	// call Client.Login once before running checks; thereafter the
+	// client detects expired sessions (401, or 3xx redirecting to the
+	// login URL) and transparently re-authenticates.
+	Login *LoginConfig
+
+	// ReloginEvery forces a proactive re-auth every N requests. 0
+	// disables proactive re-auth; reactive detection still runs.
+	ReloginEvery int64
 }
 
 type Client struct {
-	httpClient *http.Client
-	maxBody    int64
-	rl         *rateLimiter
-	budget     *requestBudget
-	userAgent  string
-	headers    map[string]string
+	httpClient   *http.Client
+	maxBody      int64
+	rl           *rateLimiter
+	budget       *requestBudget
+	userAgent    string
+	headers      map[string]string
+	reauth       *reauthenticator
+	reloginEvery int64
+	reqCounter   atomic.Uint64
 }
 
 func New(opts Options) (*Client, error) {
@@ -82,8 +104,23 @@ func New(opts Options) (*Client, error) {
 	}
 	if !opts.DisableCookies {
 		jar, err := cookiejar.New(nil)
-		if err == nil {
-			client.Jar = jar
+		if err != nil {
+			return nil, err
+		}
+		client.Jar = jar
+		if raw := strings.TrimSpace(opts.Headers["Cookie"]); raw != "" && strings.TrimSpace(opts.BaseURL) != "" {
+			u, err := url.Parse(opts.BaseURL)
+			if err != nil {
+				return nil, err
+			}
+			cookies := parseCookieHeader(raw)
+			if len(cookies) > 0 {
+				jar.SetCookies(u, cookies)
+			}
+			// Drop the raw header so the jar owns cookies from here on;
+			// otherwise a static Cookie header would mask Set-Cookie
+			// rotations the server sends on subsequent responses.
+			delete(opts.Headers, "Cookie")
 		}
 	}
 	if !opts.FollowRedirects {
@@ -128,7 +165,30 @@ func New(opts Options) (*Client, error) {
 	if opts.MaxRequests > 0 {
 		c.budget = newRequestBudget(opts.MaxRequests)
 	}
+	if opts.Login != nil {
+		ra, err := newReauthenticator(opts.BaseURL, *opts.Login, client)
+		if err != nil {
+			return nil, err
+		}
+		c.reauth = ra
+		if opts.ReloginEvery > 0 {
+			c.reloginEvery = opts.ReloginEvery
+		}
+	}
 	return c, nil
+}
+
+// Login performs the initial credential POST and seeds the cookie jar
+// with the resulting session cookies. Must be called before Do when
+// Options.Login was supplied; subsequent re-auths happen automatically.
+func (c *Client) Login(ctx context.Context) error {
+	if c.reauth == nil {
+		return errors.New("httpx: Login called but no LoginConfig was configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return c.reauth.ensureFresh(ctx, c.reauth.gen.Load())
 }
 
 type Response struct {
@@ -162,6 +222,69 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 		req.Host = host
 	}
 
+	// Proactive re-auth on the configured cadence. Runs before we
+	// consume any rate-limit or budget quota for this request so a
+	// re-login doesn't steal the request's own slot.
+	if c.reauth != nil && c.reloginEvery > 0 {
+		n := c.reqCounter.Add(1)
+		if n%uint64(c.reloginEvery) == 0 {
+			if err := c.reauth.ensureFresh(ctx, c.reauth.gen.Load()); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Snapshot the re-auth generation BEFORE sending. If another
+	// goroutine re-auths while our request is in flight, our
+	// eventual "logged-out" observation is stale — ensureFresh will
+	// see gen > observedGen and skip, exactly what we want.
+	var observedGen uint64
+	if c.reauth != nil {
+		observedGen = c.reauth.gen.Load()
+	}
+
+	rsp, err := c.sendOnce(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reactive re-auth: if the server signalled the session is dead
+	// and the request is safely replayable, refresh cookies and try
+	// once more. Non-replayable POSTs fall through with the original
+	// response — the caller (check) sees the 302/401 itself.
+	if c.reauth != nil && c.reauth.isLoggedOut(rsp.raw) && isReplayable(req) {
+		_, _ = io.Copy(io.Discard, rsp.raw.Body)
+		rsp.raw.Body.Close()
+
+		if err := c.reauth.ensureFresh(ctx, observedGen); err != nil {
+			return nil, fmt.Errorf("session expired and re-auth failed: %w", err)
+		}
+		retry, err := cloneForReplay(req, ctx)
+		if err != nil {
+			return nil, err
+		}
+		rsp, err = c.sendOnce(ctx, retry)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	defer rsp.raw.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(rsp.raw.Body, c.maxBody))
+	return &Response{
+		StatusCode: rsp.raw.StatusCode,
+		Header:     cloneHeader(rsp.raw.Header),
+		Body:       body,
+	}, nil
+}
+
+// rawResp wraps *http.Response so Do can pass it through sendOnce
+// without losing access to Body for the optional retry path.
+type rawResp struct {
+	raw *http.Response
+}
+
+func (c *Client) sendOnce(ctx context.Context, req *http.Request) (*rawResp, error) {
 	if c.rl != nil {
 		if err := c.rl.Wait(ctx); err != nil {
 			return nil, err
@@ -172,19 +295,35 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			return nil, err
 		}
 	}
-
 	rsp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer rsp.Body.Close()
+	return &rawResp{raw: rsp}, nil
+}
 
-	body, _ := io.ReadAll(io.LimitReader(rsp.Body, c.maxBody))
-	return &Response{
-		StatusCode: rsp.StatusCode,
-		Header:     cloneHeader(rsp.Header),
-		Body:       body,
-	}, nil
+func isReplayable(req *http.Request) bool {
+	if req.Body == nil || req.Body == http.NoBody {
+		return true
+	}
+	return req.GetBody != nil
+}
+
+func cloneForReplay(req *http.Request, ctx context.Context) (*http.Request, error) {
+	nr := req.Clone(ctx)
+	// Strip any Cookie header the stdlib may have stamped on the
+	// original request — otherwise the cloned request carries the
+	// stale value and the jar's fresh cookie gets appended (the
+	// server reads the first match and we loop forever).
+	nr.Header.Del("Cookie")
+	if req.GetBody != nil {
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		nr.Body = body
+	}
+	return nr, nil
 }
 
 func (c *Client) Get(ctx context.Context, rawURL string) (*Response, error) {
@@ -196,6 +335,19 @@ func (c *Client) Get(ctx context.Context, rawURL string) (*Response, error) {
 		return nil, err
 	}
 	return c.Do(ctx, req)
+}
+
+// parseCookieHeader splits a raw "name=value; name2=value2" Cookie header
+// into []*http.Cookie via http.Request.Cookies(), the same parser the
+// stdlib uses on the server side. Path is forced to "/" so the seeded
+// cookies apply to every request path against the jar's origin.
+func parseCookieHeader(raw string) []*http.Cookie {
+	req := &http.Request{Header: http.Header{"Cookie": []string{raw}}}
+	cookies := req.Cookies()
+	for _, c := range cookies {
+		c.Path = "/"
+	}
+	return cookies
 }
 
 func cloneHeader(h http.Header) http.Header {

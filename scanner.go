@@ -62,9 +62,20 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 ForceIPv4:       cfg.IPv4Only,
                 ForceIPv6:       cfg.IPv6Only,
                 DisableCookies:  cfg.NoCookies,
+                BaseURL:         cfg.Target,
+                Login:           buildLoginConfig(cfg),
+                ReloginEvery:    cfg.ReloginEvery,
         })
         if err != nil {
                 return err
+        }
+        if strings.TrimSpace(cfg.LoginURL) != "" {
+                if err := client.Login(ctx); err != nil {
+                        return fmt.Errorf("initial login failed: %w", err)
+                }
+                if cfg.Verbose {
+                        log.Printf("Login: authenticated as %q via %s", cfg.LoginUser, cfg.LoginURL)
+                }
         }
         eng := engine.New(client, engine.Options{Threads: cfg.Threads})
         store := engine.NewEndpointStore()
@@ -773,6 +784,19 @@ func cleanLine(s string) string {
 func isDiscoveryFindingID(id string) bool {
         u := strings.ToUpper(strings.TrimSpace(id))
         return strings.HasPrefix(u, "D-") || strings.HasPrefix(u, "C-")
+}
+
+func buildLoginConfig(cfg config.RuntimeConfig) *httpx.LoginConfig {
+        if strings.TrimSpace(cfg.LoginURL) == "" {
+                return nil
+        }
+        return &httpx.LoginConfig{
+                URL:       strings.TrimSpace(cfg.LoginURL),
+                Username:  cfg.LoginUser,
+                Password:  cfg.LoginPass,
+                UserField: cfg.LoginUserField,
+                PassField: cfg.LoginPassField,
+        }
 }
 
 func buildHeaderMap(cfg config.RuntimeConfig) map[string]string {
