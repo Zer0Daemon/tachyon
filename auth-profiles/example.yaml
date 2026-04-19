@@ -1,0 +1,5 @@
+headers:
+  - "Accept: application/json"
+cookie: "PHPSESSID=replace_me; security=low"
+bearer_token: ""
+user_agent: "Mozilla/5.0 (compatible; TachyonScanner/1.0)"

@@ -1,0 +1,80 @@
+# ── Compiled binaries ─────────────────────────────────────────────────────────
+/tachyon
+/tachyon.exe
+bin/
+build/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# ── Go build / test artifacts ─────────────────────────────────────────────────
+*.test
+*.out
+coverage.out
+cover.out
+*.prof
+
+# ── Go local workspace / cache directories ────────────────────────────────────
+.gopath/
+.gocache/
+.gomodcache/
+
+# ── Generated scan output ─────────────────────────────────────────────────────
+reports/
+scan-results/
+*.sarif
+report.html
+tachyon-report.json
+*-scan.json
+scan-*.json
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+logs/
+*.log
+
+# ── Temporary / cache files ───────────────────────────────────────────────────
+.cache/
+.tmp/
+tmp/
+temp/
+*.tmp
+*.temp
+
+# ── Python artifacts ──────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ── Secrets & environment ─────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Archives ──────────────────────────────────────────────────────────────────
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+
+# ── Replit runtime data (not part of the source tree) ────────────────────────
+.local/
+.agents/
+attached_assets/
+replit.nix
+
+# ── IDE / editor files ────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ── OS noise ──────────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+CONTRIBUTING.md

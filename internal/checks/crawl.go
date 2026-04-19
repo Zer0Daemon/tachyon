@@ -1,0 +1,279 @@
+package checks
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/Zer0Daemon/tachyon/internal/engine"
+	"github.com/Zer0Daemon/tachyon/internal/httpx"
+	"github.com/Zer0Daemon/tachyon/types"
+)
+
+// CrawlSeeds is a lightweight SPA bootstrapper:
+// - fetch the base page
+// - extract obvious absolute/relative URLs from HTML
+// - probe common API entrypoints used by SPAs (e.g. Juice Shop's /rest/*)
+type CrawlSeeds struct {
+	MaxDepth int
+	MaxPages int
+}
+
+func NewCrawlSeeds() *CrawlSeeds {
+	return &CrawlSeeds{
+		MaxDepth: 2,
+		MaxPages: 40,
+	}
+}
+
+func (c *CrawlSeeds) ID() string          { return "C-001" }
+func (c *CrawlSeeds) Name() string        { return "Crawl Seeds" }
+func (c *CrawlSeeds) Description() string { return "Extracts endpoints from HTML and probes common API seeds" }
+
+var hrefLike = regexp.MustCompile(`(?i)(href|src)\s*=\s*["']([^"']+)["']`)
+var formLike = regexp.MustCompile(`(?is)<form[^>]*>.*?</form>`)
+var actionLike = regexp.MustCompile(`(?i)action\s*=\s*["']([^"']+)["']`)
+var methodLike = regexp.MustCompile(`(?i)method\s*=\s*["']([^"']+)["']`)
+var inputNameLike = regexp.MustCompile(`(?i)<(?:input|textarea|select)[^>]*name\s*=\s*["']([^"']+)["']`)
+var endpointLike = regexp.MustCompile(`(?i)(/rest/[^"'\\s<>]+|/api/[^"'\\s<>]+|/graphql\\b|/swagger\\.json\\b|/openapi\\.json\\b)`)
+
+func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
+	base, err := url.Parse(ep.URL)
+	if err != nil {
+		return nil, nil, nil
+	}
+
+	discovered := make([]engine.Endpoint, 0, 128)
+	scripts := make([]string, 0, 32)
+	seenEndpoints := map[string]struct{}{}
+	addEndpoint := func(u *url.URL) {
+		if u == nil || !sameHost(base, u) {
+			return
+		}
+		s := u.String()
+		if _, ok := seenEndpoints[s]; ok {
+			return
+		}
+		seenEndpoints[s] = struct{}{}
+		discovered = append(discovered, engine.Endpoint{URL: s})
+	}
+
+	type queueItem struct {
+		u     string
+		depth int
+	}
+	seenPages := map[string]struct{}{}
+	queue := []queueItem{{u: ep.URL, depth: 0}}
+	pagesVisited := 0
+	maxDepth := c.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 2
+	}
+	maxPages := c.MaxPages
+	if maxPages <= 0 {
+		maxPages = 40
+	}
+
+	for len(queue) > 0 && pagesVisited < maxPages {
+		item := queue[0]
+		queue = queue[1:]
+		if _, ok := seenPages[item.u]; ok {
+			continue
+		}
+		seenPages[item.u] = struct{}{}
+
+		rsp, err := client.Get(ctx, item.u)
+		if err != nil || len(rsp.Body) == 0 {
+			continue
+		}
+		pagesVisited++
+		body := string(rsp.Body)
+		ct := strings.ToLower(rsp.Header.Get("Content-Type"))
+		isHTML := strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
+		if !isHTML {
+			continue
+		}
+
+		// href/src extraction
+		for _, m := range hrefLike.FindAllStringSubmatch(body, -1) {
+			if len(m) < 3 {
+				continue
+			}
+			raw := strings.TrimSpace(m[2])
+			if raw == "" || strings.HasPrefix(raw, "javascript:") || strings.HasPrefix(raw, "mailto:") {
+				continue
+			}
+			u, err := url.Parse(raw)
+			if err != nil {
+				continue
+			}
+			resolved := base.ResolveReference(u)
+			addEndpoint(resolved)
+			if strings.EqualFold(m[1], "src") && looksLikeJS(resolved.Path) {
+				scripts = append(scripts, resolved.String())
+			}
+			if item.depth < maxDepth && looksLikeNavigablePath(resolved.Path) {
+				queue = append(queue, queueItem{u: resolved.String(), depth: item.depth + 1})
+			}
+		}
+
+		// Form/action extraction with parameter harvesting.
+		for _, fm := range formLike.FindAllString(body, -1) {
+			actionURL, method := parseFormMeta(fm)
+			if actionURL == "" {
+				actionURL = item.u
+			}
+			u, err := url.Parse(actionURL)
+			if err != nil {
+				continue
+			}
+			resolved := base.ResolveReference(u)
+			params := parseFormInputNames(fm)
+			if len(params) > 0 {
+				q := resolved.Query()
+				for _, p := range params {
+					if q.Get(p) == "" {
+						q.Set(p, "tachyon-seed")
+					}
+				}
+				resolved.RawQuery = q.Encode()
+			}
+			addEndpoint(resolved)
+			if item.depth < maxDepth && strings.EqualFold(method, "get") && looksLikeNavigablePath(resolved.Path) {
+				queue = append(queue, queueItem{u: resolved.String(), depth: item.depth + 1})
+			}
+		}
+
+		// Inline endpoint extraction for SPA bootstraps.
+		for _, hit := range endpointLike.FindAllString(body, -1) {
+			rel, err := url.Parse(hit)
+			if err != nil {
+				continue
+			}
+			addEndpoint(base.ResolveReference(rel))
+		}
+	}
+
+	// JS bundle endpoint extraction.
+	for _, jsURL := range scripts {
+		rsp, err := client.Get(ctx, jsURL)
+		if err != nil || len(rsp.Body) == 0 {
+			continue
+		}
+		body := string(rsp.Body)
+		for _, hit := range endpointLike.FindAllString(body, -1) {
+			rel, err := url.Parse(hit)
+			if err != nil {
+				continue
+			}
+			addEndpoint(base.ResolveReference(rel))
+		}
+	}
+
+	// Probe common SPA/API seeds.
+	seeds := []string{
+		"/robots.txt",
+		"/sitemap.xml",
+		"/api",
+		"/api/",
+		"/rest",
+		"/rest/",
+		"/rest/products/search?q=test",
+		"/rest/admin/application-configuration",
+		"/graphql",
+		"/swagger",
+		"/swagger.json",
+		"/openapi.json",
+	}
+	for _, p := range seeds {
+		rel, err := url.Parse(p)
+		if err != nil {
+			continue
+		}
+		resolved := base.ResolveReference(rel)
+
+		// keep scope: same origin
+		if !sameHost(base, resolved) {
+			continue
+		}
+
+		u := resolved.String()
+		rsp, err := client.Get(ctx, u)
+		if err != nil {
+			continue
+		}
+		if rsp.StatusCode == http.StatusOK || rsp.StatusCode == http.StatusUnauthorized || rsp.StatusCode == http.StatusForbidden {
+			discovered = append(discovered, engine.Endpoint{URL: u})
+		}
+	}
+
+	if len(discovered) == 0 {
+		return nil, nil, nil
+	}
+	sort.Slice(discovered, func(i, j int) bool { return discovered[i].URL < discovered[j].URL })
+	return []types.Finding{{
+		VulnerabilityID: "C-001",
+		Severity:        "INFO",
+		Description:     fmt.Sprintf("Crawl extracted additional endpoints (pages=%d depth=%d)", pagesVisited, maxDepth),
+		Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
+		Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "seed-extraction"},
+	}}, discovered, nil
+}
+
+func sameHost(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Host, b.Host) && strings.EqualFold(a.Scheme, b.Scheme)
+}
+
+func looksLikeJS(path string) bool {
+	p := strings.ToLower(path)
+	return strings.HasSuffix(p, ".js") || strings.Contains(p, ".js?")
+}
+
+func looksLikeNavigablePath(path string) bool {
+	p := strings.ToLower(path)
+	for _, ext := range []string{".css", ".jpg", ".jpeg", ".png", ".gif", ".svg", ".woff", ".woff2", ".ttf", ".ico", ".pdf", ".zip"} {
+		if strings.HasSuffix(p, ext) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseFormMeta(formHTML string) (action string, method string) {
+	method = "get"
+	if m := actionLike.FindStringSubmatch(formHTML); len(m) > 1 {
+		action = strings.TrimSpace(m[1])
+	}
+	if m := methodLike.FindStringSubmatch(formHTML); len(m) > 1 {
+		method = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	return action, method
+}
+
+func parseFormInputNames(formHTML string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, m := range inputNameLike.FindAllStringSubmatch(formHTML, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		n := strings.TrimSpace(m[1])
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		out = append(out, n)
+	}
+	return out
+}
+

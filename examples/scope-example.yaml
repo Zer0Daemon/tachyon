@@ -1,0 +1,80 @@
+# scope-example.yaml
+#
+# Tachyon scope file. Copy, rename, edit for your engagement.
+# Usage:
+#   tachyon --target https://app.example.com --scope ./scope.yaml
+#
+# Four sections:
+#
+#   in_scope                Hosts or host+path patterns you're authorized
+#                           to test. A URL must match at least one entry
+#                           here. Supports "*.example.com" wildcards.
+#
+#   out_of_scope            Hosts or paths explicitly excluded. Takes
+#                           precedence over in_scope — if a URL matches
+#                           any out_of_scope rule, it's rejected even
+#                           if it ALSO matches an in_scope rule.
+#
+#   authenticated_params    Parameter names that carry auth material
+#                           (session cookies, CSRF tokens, API keys).
+#                           Active checks will NOT replace these with
+#                           payloads — avoids killing the scanner's own
+#                           session mid-scan.
+#
+#   auth_required_paths     URL path patterns that require authentication.
+#                           If no auth is configured, the scanner will
+#                           note these as "skipped — auth required" in
+#                           the report rather than testing them anonymously.
+#
+# Pattern syntax:
+#   example.com                literal host only
+#   *.example.com              any subdomain of example.com (including bare)
+#   admin.example.com/billing  host + exact path
+#   admin.example.com/billing/*   host + path prefix (any suffix)
+#   /api/*                     path-only (used in auth_required_paths)
+#
+# Wildcards are supported ONLY as a leading "*." on hosts. Middle-glob
+# patterns like "sub.*.example.com" are rejected with an error.
+
+in_scope:
+  # Main bug-bounty scope
+  - "*.example.com"
+  - "api.example.net"
+
+  # Partner integrations also in scope per the engagement letter
+  - "partners.example.co"
+
+out_of_scope:
+  # Billing endpoints are carved out — PII risk
+  - "admin.example.com/billing/*"
+
+  # Never scan logout on anything — kills our session
+  - "*.example.com/logout"
+
+  # Third-party SSO provider is hosted here — do not touch
+  - "sso.example.com"
+
+  # Status page is a static mirror; no reason to hammer it
+  - "status.example.com"
+
+authenticated_params:
+  # Common names for session/CSRF tokens across common frameworks
+  - "session_token"
+  - "session_id"
+  - "csrf_token"
+  - "_csrf"
+  - "authenticity_token"   # Rails
+  - "RequestVerificationToken"  # ASP.NET
+  - "XSRF-TOKEN"
+  - "access_token"
+  - "api_key"
+  - "apikey"
+
+auth_required_paths:
+  # These paths should be tested authenticated only.
+  # If no --cookie / --bearer-token / --auth-profile is passed,
+  # Tachyon will skip them rather than scanning anonymously.
+  - "/api/*"
+  - "/admin/*"
+  - "/account/*"
+  - "/dashboard/*"

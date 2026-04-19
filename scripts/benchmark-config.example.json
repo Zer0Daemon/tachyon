@@ -1,0 +1,23 @@
+{
+  "defaults": {
+    "profiles": "safe,normal,aggressive",
+    "min_findings": 1,
+    "max_seconds": 200,
+    "headers": "",
+    "cookie": ""
+  },
+  "cases": [
+    {
+      "name": "demo-testfire-baseline",
+      "target": "http://demo.testfire.net",
+      "expect_ids": "D-001,C-001"
+    },
+    {
+      "name": "local-dvwa-sqli-xss",
+      "target": "http://127.0.0.1:8080",
+      "expect_ids": "S-001,X-001",
+      "forbid_ids": "G-001",
+      "cookie": "PHPSESSID=replace_me; security=low"
+    }
+  ]
+}

@@ -1,0 +1,994 @@
+// tachyon/scanner.go
+package main
+
+import (
+        "context"
+        "encoding/csv"
+        "encoding/xml"
+        "fmt"
+        "io"
+        "log"
+        "net/url"
+        "os"
+        "sort"
+        "strings"
+        "time"
+
+        "github.com/Zer0Daemon/tachyon/internal/checks"
+        "github.com/Zer0Daemon/tachyon/internal/config"
+        "github.com/Zer0Daemon/tachyon/internal/engine"
+        "github.com/Zer0Daemon/tachyon/internal/httpx"
+        "github.com/Zer0Daemon/tachyon/internal/report"
+        "github.com/Zer0Daemon/tachyon/internal/scope"
+        "github.com/Zer0Daemon/tachyon/types"
+)
+
+func RunScanner(ctx context.Context, target string, outputFormat string, threads int, timeout time.Duration, rps float64, maxRequests int64, signaturePaths string, enableSearchsploit bool) error {
+        cfg := config.RuntimeConfig{
+                Target:       target,
+                Output:       outputFormat,
+                Threads:      threads,
+                Timeout:      timeout,
+                RPS:          rps,
+                MaxRequests:  maxRequests,
+                Signatures:   signaturePaths,
+                Searchsploit: enableSearchsploit,
+        }
+        return RunScannerWithConfig(ctx, cfg)
+}
+
+func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
+        timeout := cfg.Timeout
+        if timeout <= 0 {
+                timeout = 30 * time.Second
+        }
+        ctx, cancel := context.WithTimeout(ctx, timeout)
+        defer cancel()
+
+        results := types.Results{
+                ScanTarget: cfg.Target,
+                RunDate:    time.Now().Format(time.RFC1123),
+        }
+
+        client, err := httpx.New(httpx.Options{
+                Timeout:         cfg.Timeout,
+                FollowRedirects: cfg.FollowRedirects,
+                MaxBodyBytes:    1 << 20,
+                RateLimitRPS:    cfg.RPS,
+                MaxRequests:     cfg.MaxRequests,
+                Proxy:           cfg.Proxy,
+                UserAgent:       cfg.UserAgent,
+                Headers:         buildHeaderMap(cfg),
+                ForceIPv4:       cfg.IPv4Only,
+                ForceIPv6:       cfg.IPv6Only,
+                DisableCookies:  cfg.NoCookies,
+        })
+        if err != nil {
+                return err
+        }
+        eng := engine.New(client, engine.Options{Threads: cfg.Threads})
+        store := engine.NewEndpointStore()
+        seed, _ := store.Add(cfg.Target)
+        extraDiscoveryPaths, err := checks.LoadDiscoveryPaths(cfg.DiscoveryDB)
+        if err != nil {
+                return err
+        }
+
+        // Load scope file if the user supplied one. A nil *Scope means
+        // "no scope restrictions" — callers treat nil-safe all the way down.
+        scopePolicy, err := scope.Load(cfg.ScopeFile)
+        if err != nil {
+                return err
+        }
+        if scopePolicy != nil {
+                // Validate the target itself against scope first — a typo
+                // in the CLI target shouldn't produce a "0 endpoints" scan
+                // with no explanation.
+                if !scopePolicy.Allowed(cfg.Target) {
+                        return fmt.Errorf("target %q is not allowed by scope file %q", cfg.Target, cfg.ScopeFile)
+                }
+                if cfg.Verbose {
+                        log.Printf("Scope loaded (%s): %s", cfg.ScopeFile, scopePolicy.Summary())
+                }
+        }
+
+        // --- PHASE 1: RECON & DISCOVERY ---
+        if cfg.Verbose {
+                log.Println("Phase 1: Recon and discovery")
+        }
+        reconChecks := []engine.Check{
+                checks.NewWAFDetection(),
+                checks.NewHeaderFingerprint(),
+                checks.NewVersionAudit(),
+                checks.NewCrawlSeeds(),
+                checks.NewDiscovery(extraDiscoveryPaths),
+                checks.NewGitExposure(),
+        }
+        if strings.TrimSpace(cfg.Signatures) != "" {
+                paths := strings.Split(cfg.Signatures, ",")
+                plugins, err := checks.LoadSignaturePlugins(paths)
+                if err != nil {
+                        return err
+                }
+                reconChecks = append(reconChecks, plugins...)
+        }
+        reconChecks = filterChecksByPluginSelection(reconChecks, cfg.Plugins)
+
+        phase1, _ := eng.RunPhase(ctx, reconChecks, []engine.Endpoint{seed})
+        results.Findings = append(results.Findings, phase1.Findings...)
+        for _, ep := range phase1.Discovered {
+                if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
+                        continue
+                }
+                store.Add(ep.URL)
+        }
+        for _, extra := range buildCompatSeedEndpoints(cfg) {
+                if scopePolicy != nil && !scopePolicy.Allowed(extra) {
+                        continue
+                }
+                store.Add(extra)
+        }
+
+        discovered := store.List()
+        // Additional scope pass over everything currently in the store
+        // (the seed itself and anything added pre-scope-aware). Filter
+        // in place so later phases never see out-of-scope endpoints.
+        if scopePolicy != nil {
+                kept := discovered[:0]
+                dropped := 0
+                for _, ep := range discovered {
+                        if scopePolicy.Allowed(ep.URL) {
+                                kept = append(kept, ep)
+                        } else {
+                                dropped++
+                        }
+                }
+                discovered = kept
+                if cfg.Verbose && dropped > 0 {
+                        log.Printf("Scope filter: dropped %d out-of-scope endpoint%s", dropped, plural(dropped))
+                }
+        }
+        if cfg.Verbose {
+                log.Printf("Phase 1 complete: %d endpoint%s discovered\n", len(discovered), plural(len(discovered)))
+        }
+
+        // --- PHASE 2: DEEP VULNERABILITY SCAN ---
+        //
+        // Profile → active check set:
+        //
+        //   stealth:    none (passive recon only; phase 2 is skipped)
+        //   polite:     SQLi (S-001) + XSS + Traversal + OpenRedirect + SSTI
+        //   normal:     same as polite (baseline active checks)
+        //   aggressive: baseline + blind SQLi (S-002) + command injection (C-002)
+        //
+        // Blind SQLi and command injection are time-based: each probe
+        // intentionally burns wall-clock time. Gating them to -A keeps
+        // default scans fast and keeps polite-mode unobtrusive.
+        if cfg.Profile == "stealth" {
+                if cfg.Verbose {
+                        log.Println("Phase 2: skipped (stealth profile — passive recon only)")
+                }
+                return SaveResults(results, cfg.Output, cfg.OutputPath)
+        }
+
+        if cfg.Verbose {
+                log.Printf("Phase 2: Active vulnerability checks (profile=%s)\n", cfg.Profile)
+        }
+        vulnChecks := []engine.Check{
+                checks.NewSQLInjection(),
+                checks.NewXSS(),
+                checks.NewTraversal(),
+                checks.NewOpenRedirect(),
+                checks.NewSSTI(),
+        }
+        if cfg.Profile == "aggressive" {
+                vulnChecks = append(vulnChecks,
+                        checks.NewBlindSQLi(),
+                        checks.NewCmdInjection(),
+                )
+        }
+        vulnChecks = filterChecksByPluginSelection(vulnChecks, cfg.Plugins)
+        vulnChecks = filterChecksByTuning(vulnChecks, cfg.Tuning)
+        attackTargets := filterAttackSurfaceEndpoints(discovered)
+        // Apply scope to attack surface too (belt-and-braces — discovered
+        // was already filtered, but filterAttackSurfaceEndpoints may
+        // introduce synthetic candidates in some paths).
+        if scopePolicy != nil {
+                kept := attackTargets[:0]
+                for _, ep := range attackTargets {
+                        if scopePolicy.Allowed(ep.URL) {
+                                kept = append(kept, ep)
+                        }
+                }
+                attackTargets = kept
+        }
+        if cfg.Verbose {
+                log.Printf("Phase 2 scope: %d endpoint%s found, %d attack-surface endpoint%s checked\n", len(discovered), plural(len(discovered)), len(attackTargets), plural(len(attackTargets)))
+        }
+
+        phase2, _ := eng.RunPhase(ctx, vulnChecks, attackTargets)
+        results.Findings = append(results.Findings, phase2.Findings...)
+
+        if cfg.Searchsploit {
+                enriched := checks.SearchSploitEnrich(ctx, results.Findings)
+                results.Findings = append(results.Findings, enriched...)
+        }
+
+        // --- PHASE 3: CHAIN DISCOVERY ---
+        //
+        // Runs after all other checks so it sees the complete finding
+        // set, including searchsploit enrichment. Emits CH-xxx findings
+        // that tie component findings together into attack narratives.
+        // Skipped on stealth (which has no phase 2 findings anyway) and
+        // when the user explicitly disabled chain discovery.
+        if cfg.Profile != "stealth" {
+                if chains := checks.DiscoverChains(results.Findings); len(chains) > 0 {
+                        if cfg.Verbose {
+                                log.Printf("Chain discovery: %d attack chain%s identified", len(chains), plural(len(chains)))
+                        }
+                        results.Findings = append(results.Findings, chains...)
+                }
+        }
+
+        return SaveResults(results, cfg.Output, cfg.OutputPath)
+}
+
+func SaveResults(results types.Results, format string, outputPath string) error {
+        results = report.BakeResults(results)
+        w := io.Writer(os.Stdout)
+        var file *os.File
+        var err error
+        if strings.TrimSpace(outputPath) != "" && outputPath != "." && !isLikelyFormatToken(outputPath) {
+                if err := os.MkdirAll(dirOf(outputPath), 0o755); err != nil && dirOf(outputPath) != "." {
+                        return err
+                }
+                file, err = os.Create(outputPath)
+                if err != nil {
+                        return err
+                }
+                defer file.Close()
+                w = file
+        }
+
+        switch format {
+        case "json":
+                data, err := results.ToJSON()
+                if err != nil {
+                        return err
+                }
+                fmt.Fprintln(w, string(data))
+        case "sarif":
+                data, err := report.ToSARIF(results)
+                if err != nil {
+                        return err
+                }
+                fmt.Fprintln(w, string(data))
+        case "html":
+                data, err := report.ToHTML(results)
+                if err != nil {
+                        return err
+                }
+                fmt.Fprintln(w, string(data))
+        case "xml":
+                data, err := xml.MarshalIndent(results, "", "  ")
+                if err != nil {
+                        return err
+                }
+                fmt.Fprintf(w, "%s%s\n", xml.Header, string(data))
+        case "csv":
+                writer := csv.NewWriter(w)
+                writer.Write([]string{"ID", "Severity", "Description"})
+                for _, f := range results.Findings {
+                        writer.Write([]string{f.VulnerabilityID, f.Severity, f.Description})
+                }
+                writer.Flush()
+                return writer.Error()
+        default:
+                printTextReport(w, results)
+        }
+        return nil
+}
+
+// ---------------------------------------------------------------------------
+// Text report — the human-readable output that ships when --output=text
+// (the default). Redesigned for clarity and consistency:
+//
+//   * Single 2-space indent inside sections
+//   * Box-drawing separators (no more === rules)
+//   * Auto-detected ANSI colour when stdout is a TTY and NO_COLOR is unset
+//   * Severity and verification rendered with symbols (● ✓ ? ·) so they
+//     remain readable when colour is disabled
+//   * Section order: header → summary → actionable findings → discovery
+//
+// The renderer never uses ANSI when the output is going to a file or pipe.
+// ---------------------------------------------------------------------------
+
+// termStyle carries ANSI colour codes. All empty when colour is off,
+// so callers can concat them unconditionally.
+type termStyle struct {
+        bold      string
+        dim       string
+        reset     string
+        critical  string
+        high      string
+        medium    string
+        low       string
+        info      string
+        verified  string
+        suspected string
+        accent    string
+}
+
+func newTermStyle(w io.Writer) termStyle {
+        if !isTTYWriter(w) || os.Getenv("NO_COLOR") != "" {
+                return termStyle{}
+        }
+        return termStyle{
+                bold:      "\x1b[1m",
+                dim:       "\x1b[2m",
+                reset:     "\x1b[0m",
+                critical:  "\x1b[1;31m", // bold red
+                high:      "\x1b[31m",   // red
+                medium:    "\x1b[33m",   // yellow
+                low:       "\x1b[36m",   // cyan
+                info:      "\x1b[90m",   // bright black
+                verified:  "\x1b[32m",   // green
+                suspected: "\x1b[33m",   // yellow
+                accent:    "\x1b[36m",   // cyan
+        }
+}
+
+func isTTYWriter(w io.Writer) bool {
+        f, ok := w.(*os.File)
+        if !ok {
+                return false
+        }
+        st, err := f.Stat()
+        if err != nil {
+                return false
+        }
+        return (st.Mode() & os.ModeCharDevice) != 0
+}
+
+// severityGlyph returns the two-character glyph plus colour for a severity.
+func (s termStyle) severityGlyph(sev string) (symbol, colour, reset string) {
+        switch strings.ToUpper(strings.TrimSpace(sev)) {
+        case "CRITICAL":
+                return "● ", s.critical, s.reset
+        case "HIGH":
+                return "● ", s.high, s.reset
+        case "MEDIUM":
+                return "● ", s.medium, s.reset
+        case "LOW":
+                return "• ", s.low, s.reset
+        case "INFO":
+                return "· ", s.info, s.reset
+        }
+        return "· ", s.info, s.reset
+}
+
+// verifGlyph returns the verification indicator.
+func (s termStyle) verifGlyph(status string) (symbol, colour, reset string) {
+        switch strings.ToLower(strings.TrimSpace(status)) {
+        case "verified":
+                return "✓", s.verified, s.reset
+        case "suspected":
+                return "?", s.suspected, s.reset
+        }
+        return "·", s.dim, s.reset
+}
+
+func printTextReport(w io.Writer, results types.Results) {
+        st := newTermStyle(w)
+
+        total := len(results.Findings)
+        sevCounts := map[string]int{
+                "CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0, "OTHER": 0,
+        }
+        verifCounts := map[string]int{
+                "verified": 0, "suspected": 0, "unverified": 0, "unknown": 0,
+        }
+
+        grouped := map[string][]types.Finding{}
+        for _, f := range results.Findings {
+                sev := strings.ToUpper(strings.TrimSpace(f.Severity))
+                if _, ok := sevCounts[sev]; ok {
+                        sevCounts[sev]++
+                } else {
+                        sevCounts["OTHER"]++
+                }
+
+                vs := strings.ToLower(strings.TrimSpace(f.Verification.Status))
+                switch vs {
+                case "verified", "suspected", "unverified":
+                        verifCounts[vs]++
+                default:
+                        verifCounts["unknown"]++
+                }
+
+                key := strings.TrimSpace(f.VulnerabilityID)
+                if key == "" {
+                        key = "UNKNOWN"
+                }
+                grouped[key] = append(grouped[key], f)
+        }
+
+        ids := make([]string, 0, len(grouped))
+        discoveryIDs := make([]string, 0, len(grouped))
+        for id := range grouped {
+                if isDiscoveryFindingID(id) {
+                        discoveryIDs = append(discoveryIDs, id)
+                } else {
+                        ids = append(ids, id)
+                }
+        }
+        sort.Slice(ids, func(i, j int) bool {
+                pi := findingPriority(ids[i])
+                pj := findingPriority(ids[j])
+                return pi < pj || (pi == pj && ids[i] < ids[j])
+        })
+        sort.Slice(discoveryIDs, func(i, j int) bool { return discoveryIDs[i] < discoveryIDs[j] })
+
+        // ---- Header box ----
+        fmt.Fprintln(w)
+        fmt.Fprintf(w, "%s╭──── TACHYON SCAN REPORT ─────────────────────────────────────────%s\n", st.bold, st.reset)
+        printHeaderField(w, st, "Target", fallback(results.ScanTarget, "unknown"))
+        printHeaderField(w, st, "Run date", fallback(results.RunDate, "unknown"))
+        printHeaderField(w, st, "Findings", fmt.Sprintf("%d", total))
+        fmt.Fprintf(w, "%s╰──────────────────────────────────────────────────────────────────%s\n", st.bold, st.reset)
+
+        // ---- Summary ----
+        fmt.Fprintln(w)
+        printSectionTitle(w, st, "SUMMARY")
+        printSummaryLine(w, st, sevCounts, verifCounts)
+
+        if total == 0 {
+                fmt.Fprintln(w)
+                printSectionTitle(w, st, "RESULT")
+                fmt.Fprintf(w, "  %sNo findings detected.%s\n", st.dim, st.reset)
+                fmt.Fprintln(w)
+                return
+        }
+
+        // ---- Actionable findings ----
+        if len(ids) > 0 {
+                fmt.Fprintln(w)
+                printSectionTitle(w, st, "FINDINGS — Actionable")
+                for _, id := range ids {
+                        printFindingGroup(w, st, id, grouped[id])
+                }
+        }
+
+        // ---- Discovery/Recon ----
+        if len(discoveryIDs) > 0 {
+                fmt.Fprintln(w)
+                printSectionTitle(w, st, "DISCOVERY & RECON")
+                for _, id := range discoveryIDs {
+                        printFindingGroup(w, st, id, grouped[id])
+                }
+        }
+
+        fmt.Fprintln(w)
+}
+
+func printHeaderField(w io.Writer, st termStyle, label, value string) {
+        fmt.Fprintf(w, "%s│%s %s%-10s%s %s\n", st.bold, st.reset, st.dim, label, st.reset, value)
+}
+
+func printSectionTitle(w io.Writer, st termStyle, title string) {
+        fmt.Fprintf(w, "  %s%s%s\n", st.bold, title, st.reset)
+        fmt.Fprintf(w, "  %s%s%s\n", st.dim, strings.Repeat("─", 66), st.reset)
+}
+
+func printSummaryLine(w io.Writer, st termStyle, sev, verif map[string]int) {
+        fmt.Fprintf(w, "  %sSeverity%s       ", st.dim, st.reset)
+        parts := []string{}
+        if sev["CRITICAL"] > 0 {
+                parts = append(parts, fmt.Sprintf("%s● %d critical%s", st.critical, sev["CRITICAL"], st.reset))
+        }
+        if sev["HIGH"] > 0 {
+                parts = append(parts, fmt.Sprintf("%s● %d high%s", st.high, sev["HIGH"], st.reset))
+        }
+        if sev["MEDIUM"] > 0 {
+                parts = append(parts, fmt.Sprintf("%s● %d medium%s", st.medium, sev["MEDIUM"], st.reset))
+        }
+        if sev["LOW"] > 0 {
+                parts = append(parts, fmt.Sprintf("%s• %d low%s", st.low, sev["LOW"], st.reset))
+        }
+        if sev["INFO"] > 0 {
+                parts = append(parts, fmt.Sprintf("%s· %d info%s", st.info, sev["INFO"], st.reset))
+        }
+        if len(parts) == 0 {
+                parts = append(parts, fmt.Sprintf("%snone%s", st.dim, st.reset))
+        }
+        fmt.Fprintln(w, strings.Join(parts, "   "))
+
+        fmt.Fprintf(w, "  %sVerification%s   ", st.dim, st.reset)
+        vparts := []string{}
+        if verif["verified"] > 0 {
+                vparts = append(vparts, fmt.Sprintf("%s✓ %d verified%s", st.verified, verif["verified"], st.reset))
+        }
+        if verif["suspected"] > 0 {
+                vparts = append(vparts, fmt.Sprintf("%s? %d suspected%s", st.suspected, verif["suspected"], st.reset))
+        }
+        if verif["unverified"] > 0 {
+                vparts = append(vparts, fmt.Sprintf("%s· %d unverified%s", st.dim, verif["unverified"], st.reset))
+        }
+        if verif["unknown"] > 0 {
+                vparts = append(vparts, fmt.Sprintf("%s· %d unknown%s", st.dim, verif["unknown"], st.reset))
+        }
+        if len(vparts) == 0 {
+                vparts = append(vparts, fmt.Sprintf("%s(no verification data)%s", st.dim, st.reset))
+        }
+        fmt.Fprintln(w, strings.Join(vparts, "   "))
+}
+
+func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Finding) {
+        sort.Slice(items, func(i, j int) bool {
+                si := severityRank(items[i].Severity)
+                sj := severityRank(items[j].Severity)
+                if si != sj {
+                        return si < sj
+                }
+                return items[i].Description < items[j].Description
+        })
+
+        head := items[0]
+        sym, col, reset := st.severityGlyph(head.Severity)
+        sev := safeSeverity(head.Severity)
+        name := fallback(extractShortName(head.Description), id)
+
+        // Group title: ● CRITICAL  S-001   SQL Injection                  2 instances
+        fmt.Fprintf(w, "\n  %s%s%-8s%s  %s%-6s%s  %-40s  %s%d instance%s%s\n",
+                col, sym, sev, reset,
+                st.bold, id, st.reset,
+                truncate(name, 40),
+                st.dim, len(items), plural(len(items)), st.reset,
+        )
+
+        if strings.TrimSpace(head.Description) != "" && head.Description != name {
+                fmt.Fprintf(w, "    %s%s%s\n", st.dim, truncate(cleanLine(head.Description), 90), st.reset)
+        }
+        if strings.TrimSpace(head.Remediation) != "" {
+                fmt.Fprintf(w, "    %sFix:%s %s\n", st.dim, st.reset, truncate(cleanLine(head.Remediation), 90))
+        }
+
+        for idx, f := range items {
+                if idx >= 5 {
+                        fmt.Fprintf(w, "    %s… %d more instance%s hidden%s\n", st.dim, len(items)-idx, plural(len(items)-idx), st.reset)
+                        break
+                }
+                url := fallback(strings.TrimSpace(f.Request.URL), "unknown URL")
+                fmt.Fprintf(w, "    %s↳%s %s\n", st.dim, st.reset, shortURL(url, 90))
+                if v := verificationLine(st, f.Verification); v != "" {
+                        fmt.Fprintf(w, "      %s\n", v)
+                }
+                printEvidence(w, st, f.Evidence)
+        }
+}
+
+func verificationLine(st termStyle, v types.Verification) string {
+        if strings.TrimSpace(v.Status) == "" && v.Confidence == 0 && strings.TrimSpace(v.Method) == "" {
+                return ""
+        }
+        sym, col, reset := st.verifGlyph(v.Status)
+        parts := []string{fmt.Sprintf("%s%s %s%s", col, sym, fallback(v.Status, "unknown"), reset)}
+        if v.Confidence > 0 {
+                parts = append(parts, fmt.Sprintf("%sconfidence %.2f%s", st.dim, v.Confidence, st.reset))
+        }
+        if m := strings.TrimSpace(v.Method); m != "" {
+                parts = append(parts, fmt.Sprintf("%svia %s%s", st.dim, m, st.reset))
+        }
+        return strings.Join(parts, " · ")
+}
+
+func printEvidence(w io.Writer, st termStyle, evidence []types.Evidence) {
+        if len(evidence) == 0 {
+                return
+        }
+        printed := 0
+        for _, ev := range evidence {
+                if printed >= 2 {
+                        break
+                }
+                if ev.StatusCode <= 0 && strings.TrimSpace(ev.URL) == "" &&
+                        strings.TrimSpace(ev.Notes) == "" && strings.TrimSpace(ev.Snippet) == "" {
+                        continue
+                }
+                printed++
+                label := evidenceLabel(ev)
+                head := fmt.Sprintf("%s└─ %s%s", st.dim, label, st.reset)
+                if ev.StatusCode > 0 {
+                        head += fmt.Sprintf(" %sHTTP %d%s", st.accent, ev.StatusCode, st.reset)
+                }
+                fmt.Fprintf(w, "      %s\n", head)
+                if strings.TrimSpace(ev.Notes) != "" {
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, truncate(cleanLine(ev.Notes), 100), st.reset)
+                }
+                if strings.TrimSpace(ev.Snippet) != "" && shouldPrintSnippet(ev) {
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, truncate(cleanLine(ev.Snippet), 100), st.reset)
+                }
+        }
+}
+
+// extractShortName tries to pull a short, human-friendly name out of
+// a long description. Uses the text before the first " at " / " via "
+// / " (" if present, otherwise returns the full description.
+func extractShortName(desc string) string {
+        desc = cleanLine(desc)
+        for _, sep := range []string{" at ", " via ", " in ", " (", ":"} {
+                if i := strings.Index(desc, sep); i > 0 && i < 50 {
+                        return desc[:i]
+                }
+        }
+        if len(desc) > 40 {
+                return desc[:40]
+        }
+        return desc
+}
+
+// ---------------------------------------------------------------------------
+// Compatibility shims — keep the old helper names so nothing else breaks
+// ---------------------------------------------------------------------------
+
+// printRule / printField / printSectionHeader / printIndentedField /
+// printFindingSection / verificationSummary are kept for any callers
+// that may import them. They delegate to the new renderer's style.
+
+func printRule(w io.Writer, token string) {
+        fmt.Fprintln(w, strings.Repeat(token, 66))
+}
+
+func printField(w io.Writer, label string, value string) {
+        fmt.Fprintf(w, "  %-14s %s\n", label+":", value)
+}
+
+func printSectionHeader(w io.Writer, title string) {
+        fmt.Fprintln(w, "  "+title)
+        fmt.Fprintln(w, "  "+strings.Repeat("─", len(title)))
+}
+
+func printIndentedField(w io.Writer, label string, value string, spaces int) {
+        pad := strings.Repeat(" ", spaces)
+        fmt.Fprintf(w, "%s%-12s %s\n", pad, label+":", value)
+}
+
+func printFindingSection(w io.Writer, title string, ids []string, grouped map[string][]types.Finding, emptyMessage string) {
+        st := newTermStyle(w)
+        printSectionTitle(w, st, title)
+        if len(ids) == 0 {
+                fmt.Fprintf(w, "  %s%s%s\n", st.dim, emptyMessage, st.reset)
+                return
+        }
+        for _, id := range ids {
+                printFindingGroup(w, st, id, grouped[id])
+        }
+}
+
+func verificationSummary(v types.Verification) string {
+        parts := []string{fallback(v.Status, "unknown")}
+        if v.Confidence > 0 {
+                parts = append(parts, fmt.Sprintf("confidence %.2f", v.Confidence))
+        }
+        if strings.TrimSpace(v.Method) != "" {
+                parts = append(parts, "via "+strings.TrimSpace(v.Method))
+        }
+        return strings.Join(parts, " | ")
+}
+
+func evidenceLabel(ev types.Evidence) string {
+        if strings.TrimSpace(ev.Title) != "" {
+                return cleanLine(ev.Title)
+        }
+        if strings.TrimSpace(ev.Step) != "" {
+                return capitalize(strings.TrimSpace(ev.Step))
+        }
+        return "Supporting detail"
+}
+
+func cleanLine(s string) string {
+        return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+}
+
+func isDiscoveryFindingID(id string) bool {
+        u := strings.ToUpper(strings.TrimSpace(id))
+        return strings.HasPrefix(u, "D-") || strings.HasPrefix(u, "C-")
+}
+
+func buildHeaderMap(cfg config.RuntimeConfig) map[string]string {
+        h := map[string]string{}
+        for _, raw := range cfg.AddHeaders {
+                if strings.TrimSpace(raw) == "" {
+                        continue
+                }
+                parts := strings.SplitN(raw, ":", 2)
+                if len(parts) != 2 {
+                        continue
+                }
+                k := strings.TrimSpace(parts[0])
+                v := strings.TrimSpace(parts[1])
+                if k != "" {
+                        h[k] = v
+                }
+        }
+        if cfg.VHost != "" {
+                h["Host"] = strings.TrimSpace(cfg.VHost)
+        }
+        return h
+}
+
+func isLikelyFormatToken(v string) bool {
+        switch strings.ToLower(strings.TrimSpace(v)) {
+        case "text", "txt", "json", "xml", "csv", "sarif", "html", "htm", "sql", "sqld":
+                return true
+        default:
+                return false
+        }
+}
+
+func dirOf(path string) string {
+        i := strings.LastIndex(path, "/")
+        if i <= 0 {
+                return "."
+        }
+        return path[:i]
+}
+
+func severityRank(sev string) int {
+        switch strings.ToUpper(strings.TrimSpace(sev)) {
+        case "CRITICAL":
+                return 1
+        case "HIGH":
+                return 2
+        case "MEDIUM":
+                return 3
+        case "LOW":
+                return 4
+        case "INFO":
+                return 5
+        default:
+                return 6
+        }
+}
+
+func findingPriority(id string) int {
+        // Prioritize likely-impacting vulnerabilities over discovery/noise.
+        switch {
+        case strings.HasPrefix(id, "S-"):
+                return 1
+        case strings.HasPrefix(id, "X-"):
+                return 2
+        case strings.HasPrefix(id, "V-"):
+                return 3
+        case strings.HasPrefix(id, "G-"):
+                return 4
+        case strings.HasPrefix(id, "H-"):
+                return 5
+        case strings.HasPrefix(id, "E-"):
+                return 6
+        case strings.HasPrefix(id, "C-"):
+                return 7
+        case strings.HasPrefix(id, "D-"):
+                return 8
+        default:
+                return 9
+        }
+}
+
+func plural(n int) string {
+        if n == 1 {
+                return ""
+        }
+        return "s"
+}
+
+func truncate(s string, max int) string {
+        if max <= 0 || len(s) <= max {
+                return s
+        }
+        return s[:max] + "..."
+}
+
+func safeSeverity(s string) string {
+        if strings.TrimSpace(s) == "" {
+                return "UNKNOWN"
+        }
+        return strings.ToUpper(strings.TrimSpace(s))
+}
+
+func fallback(s, def string) string {
+        if strings.TrimSpace(s) == "" {
+                return def
+        }
+        return s
+}
+
+func shortURL(raw string, max int) string {
+        if max <= 0 || len(raw) <= max {
+                return raw
+        }
+        // Keep protocol+host and tail for quick readability.
+        if max < 20 {
+                return truncate(raw, max)
+        }
+        head := raw[:max/2]
+        tail := raw[len(raw)-max/3:]
+        return head + "..." + tail
+}
+
+func shouldPrintSnippet(ev types.Evidence) bool {
+        step := strings.ToLower(strings.TrimSpace(ev.Step))
+        title := strings.ToLower(strings.TrimSpace(ev.Title))
+        // Prefer the decisive part of a PoC chain.
+        if step == "aha" || strings.Contains(title, "aha") {
+                return true
+        }
+        // Print snippet for first-class evidence without explicit chain info.
+        return step == "" && title == ""
+}
+
+func capitalize(s string) string {
+        if s == "" {
+                return s
+        }
+        b := []byte(s)
+        if b[0] >= 'a' && b[0] <= 'z' {
+                b[0] -= 32
+        }
+        return string(b)
+}
+
+// filterAttackSurfaceEndpoints removes obvious static assets from active vuln checks.
+// We still keep static assets in discovery/recon style checks, but avoid SQLi/XSS noise.
+// Parameterised endpoints are sorted first so active checks consume them before the
+// request budget is exhausted by parameterless paths.
+func filterAttackSurfaceEndpoints(endpoints []engine.Endpoint) []engine.Endpoint {
+        out := make([]engine.Endpoint, 0, len(endpoints))
+        for _, ep := range endpoints {
+                if isAttackSurfaceURL(ep.URL) {
+                        out = append(out, ep)
+                }
+        }
+        sort.SliceStable(out, func(i, j int) bool {
+                ui, _ := url.Parse(out[i].URL)
+                uj, _ := url.Parse(out[j].URL)
+                iHasParams := ui != nil && ui.RawQuery != ""
+                jHasParams := uj != nil && uj.RawQuery != ""
+                if iHasParams != jHasParams {
+                        return iHasParams // parameterised endpoints first
+                }
+                return out[i].URL < out[j].URL // stable alphabetical within each group
+        })
+        return out
+}
+
+func isAttackSurfaceURL(raw string) bool {
+        u, err := url.Parse(strings.TrimSpace(raw))
+        if err != nil {
+                return false
+        }
+        path := strings.ToLower(u.Path)
+        if path == "" || path == "/" {
+                return true
+        }
+
+        // If query parameters exist, keep it in-scope for active checks even on static-looking paths.
+        if u.RawQuery != "" {
+                return true
+        }
+
+        staticExt := map[string]struct{}{
+                ".js": {}, ".mjs": {}, ".css": {}, ".map": {},
+                ".png": {}, ".jpg": {}, ".jpeg": {}, ".gif": {}, ".webp": {}, ".svg": {}, ".ico": {},
+                ".woff": {}, ".woff2": {}, ".ttf": {}, ".eot": {},
+                ".mp4": {}, ".webm": {}, ".mp3": {}, ".wav": {},
+                ".pdf": {}, ".zip": {}, ".tar": {}, ".gz": {}, ".rar": {}, ".7z": {},
+        }
+        for ext := range staticExt {
+                if strings.HasSuffix(path, ext) {
+                        return false
+                }
+        }
+        return true
+}
+
+func filterChecksByPluginSelection(checksIn []engine.Check, plugins string) []engine.Check {
+        p := strings.TrimSpace(strings.ToUpper(plugins))
+        if p == "" || p == "ALL" {
+                return checksIn
+        }
+        allowed := map[string]struct{}{}
+        for _, part := range strings.Split(p, ",") {
+                v := strings.TrimSpace(part)
+                if v != "" {
+                        allowed[v] = struct{}{}
+                }
+        }
+        out := make([]engine.Check, 0, len(checksIn))
+        for _, c := range checksIn {
+                id := strings.ToUpper(strings.TrimSpace(c.ID()))
+                name := strings.ToUpper(strings.TrimSpace(c.Name()))
+                if _, ok := allowed[id]; ok {
+                        out = append(out, c)
+                        continue
+                }
+                if _, ok := allowed[name]; ok {
+                        out = append(out, c)
+                }
+        }
+        return out
+}
+
+func filterChecksByTuning(checksIn []engine.Check, tuning string) []engine.Check {
+        t := strings.TrimSpace(strings.ToLower(tuning))
+        if t == "" {
+                return checksIn
+        }
+        // Legacy tuning-inspired coarse mapping:
+        // 3 info disclosure, 4 injection, 9 sqli, b software identification
+        allowInfo := strings.Contains(t, "3") || strings.Contains(t, "b")
+        allowXSS := strings.Contains(t, "4")
+        allowSQLi := strings.Contains(t, "9")
+        out := make([]engine.Check, 0, len(checksIn))
+        for _, c := range checksIn {
+                id := strings.ToUpper(c.ID())
+                switch {
+                case strings.HasPrefix(id, "S-"):
+                        if allowSQLi {
+                                out = append(out, c)
+                        }
+                case strings.HasPrefix(id, "X-"):
+                        if allowXSS {
+                                out = append(out, c)
+                        }
+                default:
+                        if allowInfo {
+                                out = append(out, c)
+                        }
+                }
+        }
+        if len(out) == 0 {
+                return checksIn
+        }
+        return out
+}
+
+func buildCompatSeedEndpoints(cfg config.RuntimeConfig) []string {
+        base := strings.TrimRight(strings.TrimSpace(cfg.Target), "/")
+        if base == "" {
+                return nil
+        }
+        var out []string
+
+        // Cgidirs compatibility
+        cg := strings.TrimSpace(strings.ToLower(cfg.Cgidirs))
+        if cg == "all" {
+                dirs := []string{"/cgi-bin/", "/cgi/", "/scripts/"}
+                for _, d := range dirs {
+                        out = append(out, base+d)
+                }
+        } else if cg != "" && cg != "none" {
+                for _, d := range strings.Fields(cfg.Cgidirs) {
+                        if !strings.HasPrefix(d, "/") {
+                                d = "/" + d
+                        }
+                        out = append(out, base+d)
+                }
+        }
+
+        // Mutate compatibility (coarse support):
+        // 2=password-like files, 6=directory guesses from common names.
+        m := strings.TrimSpace(cfg.Mutate)
+        if strings.Contains(m, "2") {
+                for _, p := range []string{"/.htpasswd", "/passwd", "/passwords.txt", "/users.txt"} {
+                        out = append(out, base+p)
+                }
+        }
+        if strings.Contains(m, "6") {
+                for _, p := range []string{"/admin/", "/backup/", "/old/", "/test/"} {
+                        out = append(out, base+p)
+                }
+        }
+
+        return out
+}
