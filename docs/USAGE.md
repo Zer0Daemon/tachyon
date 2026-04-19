@@ -18,11 +18,12 @@ Tachyon is a high-performance, modular web security scanner. It runs both as a *
 8. [Form-Based Login (Auto-Auth)](#form-based-login-auto-auth)
 9. [Scope Control](#scope-control)
 10. [Network Options](#network-options)
-11. [Web UI](#web-ui)
-12. [Built-in Check Reference](#built-in-check-reference)
-13. [Output Formats](#output-formats)
-14. [Legacy Aliases](#legacy-aliases)
-15. [Real-World Scenario Examples](#real-world-scenario-examples)
+11. [Out-of-Band (OOB) Detection](#out-of-band-oob-detection)
+12. [Web UI](#web-ui)
+13. [Built-in Check Reference](#built-in-check-reference)
+14. [Output Formats](#output-formats)
+15. [Legacy Aliases](#legacy-aliases)
+16. [Real-World Scenario Examples](#real-world-scenario-examples)
 
 > **Note:** Run `tachyon --list-plugins` at any time to print the current list of built-in check IDs and descriptions.
 
@@ -219,7 +220,9 @@ Profiles are the fastest way to configure Tachyon for a specific situation. Each
 
 **Defaults:** 5 threads · 2 req/s · 500 requests max · 5 minute timeout
 
-**Checks enabled:** Passive only (header fingerprinting, version auditing, git exposure detection). NO active injection checks.
+**Phase 1 checks (all profiles including stealth):** W-001 (WAF detection), H-000 (header fingerprint / tech ID), V-000 (version audit), G-001 (git exposure), CR-001 (CORS misconfiguration), K-001 (cookie flags), J-001 (JWT weaknesses), C-001 (crawl seed extraction), C-003 (email harvest), D-001 (path discovery)
+
+**Phase 2 checks:** None — NO active injection checks.
 
 **Email harvester:** On by default (passive regex over already-fetched HTML/JS — zero extra requests).
 
@@ -247,7 +250,9 @@ tachyon --target https://example.com -X --output json --output-file recon.json
 
 **Defaults:** 15 threads · 8 req/s · 2,000 requests max · 5 minute timeout
 
-**Checks enabled:** S-001 (SQLi error/differential), X-001/X-010 (XSS), T-001 (path traversal), R-001 (open redirect), I-001 (SSTI). No time-based probes.
+**Phase 1 checks:** Same as stealth — W-001, H-000, V-000, G-001, CR-001, K-001, J-001, C-001, C-003, D-001
+
+**Phase 2 checks (active):** S-001 (SQLi error/differential), X-001 (XSS / reflection), T-001 (path traversal / LFI), R-001 (open redirect), I-001 (SSTI), M-001 (HTTP method tampering), B-001 (backup file exposure), SS-001 (SSRF cloud metadata). No time-based probes.
 
 **Email harvester:** Off by default. Use `--email` to enable.
 
@@ -274,7 +279,9 @@ tachyon --target https://staging.example.com -P --rps 4
 
 **Defaults:** 50 threads · 30 req/s · 10,000 requests max · 10 minute timeout
 
-**Checks enabled:** Same as polite (S-001, XSS, T-001, R-001, I-001).
+**Phase 1 checks:** Same as stealth — W-001, H-000, V-000, G-001, CR-001, K-001, J-001, C-001, C-003, D-001
+
+**Phase 2 checks (active):** Same as polite — S-001, X-001, T-001, R-001, I-001, M-001, B-001, SS-001. No time-based probes.
 
 **Email harvester:** On by default. Use `--no-email` to disable.
 
@@ -302,7 +309,11 @@ tachyon --target https://example.com -N --output pentest-md --output-file report
 
 **Defaults:** 150 threads · 100 req/s · 100,000 requests max · 15 minute timeout
 
-**Checks enabled:** Everything in normal PLUS S-002 (blind time-based SQLi) and C-002 (OS command injection). Searchsploit enrichment is enabled automatically. Crawl depth defaults to level 4 (full exhaustive crawl).
+**Phase 1 checks:** Same as stealth — W-001, H-000, V-000, G-001, CR-001, K-001, J-001, C-001, C-003, D-001
+
+**Phase 2 checks (active):** Everything in normal PLUS S-002 (blind time-based SQLi) and C-002 (OS command injection). Time-based probes are enabled.
+
+**Post-scan:** E-001 (Searchsploit enrichment) enabled automatically. CH-xxx (attack chain correlation) runs after Phase 2. Crawl depth defaults to level 4 (full exhaustive crawl).
 
 **Email harvester:** On by default. Use `--no-email` to disable.
 
@@ -804,6 +815,63 @@ tachyon --target https://example.com --useproxy socks5://127.0.0.1:1080
 
 ---
 
+## Out-of-Band (OOB) Detection
+
+OOB detection is **disabled by default**. It requires you to supply an external interaction listener (e.g. [Interactsh](https://github.com/projectdiscovery/interactsh) or Burp Collaborator). Tachyon provides the correlation engine — not the listener.
+
+When enabled, active checks mint unique callback URLs per probe and inject them into payloads (DNS lookups, HTTP pings, etc.). Any interaction that reaches your listener is matched back to the originating check and parameter and reported as **OOB-001**.
+
+---
+
+### `--oob`
+
+**What it does:** Enables OOB injection across all active checks that support it (SQLi, SSRF, SSTI, command injection, etc.). Requires `--oob-domain` to also be set.
+
+```bash
+tachyon --target https://example.com --oob --oob-domain your.interactsh.server
+```
+
+---
+
+### `--oob-domain <host>`
+
+**What it does:** Sets the OOB callback domain. Each probe gets a unique subdomain under this host (e.g. `abc123xyz.your.interactsh.server`). Your listener must handle DNS and HTTP callbacks for this domain.
+
+```bash
+tachyon --target https://example.com \
+  --oob \
+  --oob-domain your.interactsh.server
+```
+
+---
+
+### `--oob-grace <duration>`
+
+**What it does:** How long Tachyon waits after all active checks finish before closing the OOB listener — to allow late-arriving DNS/HTTP callbacks to come in. Accepts Go duration strings. Default is `10s`.
+
+**Use case:** Increase this for targets with slow DNS resolution or when using a high-latency OOB listener.
+
+```bash
+tachyon --target https://example.com \
+  --oob \
+  --oob-domain your.interactsh.server \
+  --oob-grace 30s
+```
+
+**Full OOB example:**
+
+```bash
+tachyon --target https://example.com \
+  -A \
+  --oob \
+  --oob-domain your.interactsh.server \
+  --oob-grace 20s \
+  --output pentest-html \
+  --output-file report.html
+```
+
+---
+
 ## Web UI
 
 Tachyon includes a built-in browser-based interface for managing and monitoring scans without using the command line.
@@ -884,24 +952,45 @@ tachyon --web --bind 0.0.0.0 --port 8080 --web-no-auth --allow-private
 
 ## Built-in Check Reference
 
-Run `tachyon --list-plugins` to see the full list. Here is what each check does:
+Run `tachyon --list-plugins` to see the full list. Checks are organized by phase.
+
+### Phase 1 — Recon & Discovery (all profiles, including stealth)
 
 | ID | Name | Description |
 |---|---|---|
-| H-001 / H-002 | Header Fingerprint | Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP, etc.), and information leakage. |
-| V-* | Version Audit | Compares detected software versions (web server, frameworks, libraries) against a known-vulnerable version database. Flags outdated software. |
+| W-001 | WAF Detection | Fingerprints WAF presence and vendor (Cloudflare, Akamai, ModSecurity, etc.) by probing known WAF response signatures. Results inform payload selection in Phase 2. |
+| H-000 | Header Fingerprint | Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP, X-Content-Type-Options, etc.), and technology identification. |
+| V-000 | Version Audit | Compares detected software versions (web server, frameworks, libraries, CMS) against a known-vulnerable version database. Flags outdated software. |
+| G-001 | Git Exposure | Checks whether `.git/` is publicly accessible, allowing source code and commit history to be downloaded. |
+| CR-001 | CORS Misconfiguration | Tests CORS policy for permissive `Access-Control-Allow-Origin` responses that could allow cross-origin data theft. |
+| K-001 | Cookie Flags | Inspects `Set-Cookie` headers for missing `HttpOnly` and `Secure` flags on session and sensitive cookies. |
+| J-001 | JWT Weaknesses | Tests JWTs found in headers and cookies for `alg:none` acceptance, weak HMAC secrets, and unsigned token acceptance. |
 | C-001 | Crawl Seed Extraction | Extracts links, form actions, JS-referenced endpoints, and API paths from the target to feed into active checks. Receives every D-001 hit as an additional seed so it walks discovered subtrees (e.g. `/admin/`) that aren't linked from the homepage. Not a vulnerability check itself — it builds the attack surface. |
+| C-003 | Email Harvest | Regex-scans already-fetched HTML pages and JavaScript files for email addresses. Zero extra HTTP cost — runs over content the crawler collected. Controlled by `--email` / `--no-email`. |
 | D-001 | Path Discovery | Brute-forces common paths, sensitive files, and VCS metadata (`.git/HEAD`, `.env`, `.DS_Store`, `web.config`, etc.) against the target using the built-in wordlist plus any `--wordlist` / `--discovery-db` additions. Hits are recursively fed back into C-001. |
-| G-001 | Git Exposure | Checks whether `.git/` is publicly accessible, allowing source code and history to be downloaded. |
+
+### Phase 2 — Active Vuln Checks (polite / normal / aggressive)
+
+| ID | Name | Description |
+|---|---|---|
 | S-001 | SQL Injection | Tests discovered parameters for SQL injection using error-based and differential (boolean) techniques. Covers GET/POST parameters and common injection points. |
-| S-002 | Blind SQL Injection | Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. Aggressive profile only (`-A`). |
-| X-001 / X-010 | XSS / Reflection | Tests parameters for reflected cross-site scripting and general reflection. Includes common payload bypass variations. |
+| X-001 | XSS / Reflection | Tests parameters for reflected cross-site scripting and general reflection. Includes common payload bypass variations. |
 | T-001 | Path Traversal / LFI | Tests for directory traversal vulnerabilities that could allow reading files outside the web root (e.g., `../../../../etc/passwd`). |
 | R-001 | Open Redirect | Tests redirect parameters for open redirect vulnerabilities that could be abused for phishing. |
 | I-001 | SSTI | Tests parameters for Server-Side Template Injection by injecting template syntax for common engines (Jinja2, Twig, FreeMarker, etc.). |
-| C-002 | OS Command Injection | Time-based OS command injection probes using shell metacharacters and delay payloads. Aggressive profile only (`-A`). |
-| C-003 | Email Harvester | Regex-scans already-fetched HTML pages and JavaScript files for email addresses. Zero extra HTTP cost — runs over content the crawler collected. Controlled by `--email` / `--no-email`. |
-| E-001 | Searchsploit Enrichment | Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings. |
+| M-001 | HTTP Method Tampering | Probes endpoints with non-standard HTTP methods (TRACE, PUT, DELETE, PATCH) to detect methods that are accepted but should be blocked. |
+| B-001 | Backup File Exposure | Requests common backup file extensions (`.bak`, `.old`, `.swp`, `.orig`, `~`, etc.) for every discovered path to detect accidentally exposed backups. |
+| SS-001 | SSRF Cloud Metadata | Tests URL-accepting parameters for SSRF by injecting cloud metadata endpoint URLs (AWS `169.254.169.254`, GCP, Azure) to detect server-side request forgery. |
+| S-002 | Blind SQL Injection | Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. **Aggressive profile only (`-A`).** |
+| C-002 | OS Command Injection | Time-based OS command injection probes using shell metacharacters and delay payloads. **Aggressive profile only (`-A`).** |
+
+### Post-Scan
+
+| ID | Name | Description |
+|---|---|---|
+| E-001 | Searchsploit Enrichment | Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings. Off for stealth/polite, on by default for aggressive. |
+| OOB-001 | OOB Callback Correlation | Correlates out-of-band DNS/HTTP callbacks back to the originating check and parameter. Requires `--oob` and an external listener. **Disabled by default.** |
+| CH-xxx | Attack Chain Correlation | Runs after Phase 2 completes and identifies multi-step exploit chains from individual findings (e.g. SSRF → metadata disclosure → credential theft). |
 
 ---
 
@@ -1020,7 +1109,22 @@ tachyon --target https://example.com \
   --output-file findings.json
 ```
 
-### Scenario 7: Web UI for Team-Shared Scanning
+### Scenario 7: Aggressive Scan with OOB Detection
+
+```bash
+# Start an Interactsh server or use the hosted service, then:
+tachyon --target https://example.com \
+  -A \
+  --oob \
+  --oob-domain your.interactsh.server \
+  --oob-grace 30s \
+  --output pentest-html \
+  --output-file report.html
+```
+
+---
+
+### Scenario 8: Web UI for Team-Shared Scanning
 
 ```bash
 # Start the Web UI accessible to your local team

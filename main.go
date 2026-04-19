@@ -205,26 +205,31 @@ Profiles:
                     Use for: fragile production, bug-bounty first pass,
                     rate-limited APIs.
                     Defaults: 5 threads · 2 rps · 500 requests · 5m
+                    Phase 1:  W-001 + H-000 + V-000 + G-001 + CR-001 + K-001 + J-001
+                    Phase 2:  skipped
                     Email:    on (passive regex, no extra requests)
 
   -P  polite        Active checks, conservative rate. No time-based probes.
                     Use for: authorized assessments on shared staging,
                     agreed-rate engagements.
                     Defaults: 15 threads · 8 rps · 2k requests · 5m
-                    Checks:   S-001 + XSS + T-001 + R-001 + I-001
+                    Phase 1:  W-001 + H-000 + V-000 + G-001 + CR-001 + K-001 + J-001
+                    Phase 2:  S-001 + X-001 + T-001 + R-001 + I-001 + M-001 + B-001 + SS-001
                     Email:    off (minimize PII collection; --email to enable)
 
   -N  normal        Balanced everyday scanning (default).
                     Use for: routine sweeps on targets you control.
                     Defaults: 50 threads · 30 rps · 10k requests · 10m
-                    Checks:   same as polite
+                    Phase 1:  same as polite
+                    Phase 2:  same as polite
                     Email:    on
 
   -A  aggressive    All checks, high concurrency, searchsploit enabled.
                     Use for: CTFs, internal authorized tests, CI against
                     disposable targets.
                     Defaults: 150 threads · 100 rps · 100k requests · 15m
-                    Checks:   all of normal + S-002 blind SQLi + C-002 cmd injection
+                    Phase 1:  same as polite
+                    Phase 2:  all of normal + S-002 blind SQLi + C-002 cmd injection
                     Email:    on
 
   Legacy -S is accepted as an alias for -X stealth.
@@ -295,6 +300,21 @@ Scope:
   --scope <file>              Path to a YAML scope file declaring in_scope /
                               out_of_scope / authenticated_params /
                               auth_required_paths. Omit for no restrictions.
+
+Out-of-Band (OOB) Detection:
+  OOB is disabled by default. When enabled, active checks (SQLi, SSTI,
+  SSRF, XSS, Cmd Injection) inject a unique callback URL or domain into
+  payloads. Any DNS/HTTP interaction that reaches the listener is correlated
+  back to the originating check and reported as an OOB-001 finding. A grace
+  window waits for late callbacks after the scan finishes.
+
+  Tachyon does not bundle an OOB backend. You must supply a provider (e.g.
+  Interactsh / Burp Collaborator) via --oob-domain and inject your own
+  oob.Provider implementation if needed.
+
+  --oob                    Enable OOB callback injection (default: off)
+  --oob-domain <domain>    Wildcard domain for OOB payloads (e.g. oob.example.net)
+  --oob-grace <duration>   Wait after scan for late callbacks (default: 10s)
 
 Network:
   --useragent <string>        Override the default User-Agent header
@@ -376,20 +396,35 @@ func formatDurationShort(d time.Duration) string {
 
 func printPluginList() {
         fmt.Println("Built-in checks:")
-        fmt.Println("  H-001/H-002  Header fingerprint checks")
-        fmt.Println("  V-*          Version audit checks")
-        fmt.Println("  C-001        Crawl seed extraction")
+        fmt.Println("")
+        fmt.Println("  Phase 1 — Recon & discovery (all profiles, including stealth):")
+        fmt.Println("  W-001        WAF detection")
+        fmt.Println("  H-000        Header fingerprint / technology identification")
+        fmt.Println("  V-000        Version audit (compares detected versions against vuln DB)")
+        fmt.Println("  G-001        Git exposure (.git directory open on web)")
+        fmt.Println("  CR-001       CORS misconfiguration")
+        fmt.Println("  K-001        Cookie flags (missing HttpOnly / Secure)")
+        fmt.Println("  J-001        JWT weaknesses (alg:none, weak secret)")
+        fmt.Println("  C-001        Crawl seed extraction (same-host link crawler)")
         fmt.Println("  C-003        Email harvest (regex-scraped from crawled HTML / JS)")
-        fmt.Println("  D-001        Path discovery")
-        fmt.Println("  G-001        Git exposure")
-        fmt.Println("  S-001        SQL injection (error + differential)")
-        fmt.Println("  S-002        Blind SQL injection (time-based)        [-A only]")
-        fmt.Println("  X-001/X-010  XSS/reflection checks")
+        fmt.Println("  D-001        Path discovery (wordlist fuzzing)")
+        fmt.Println("")
+        fmt.Println("  Phase 2 — Active vuln checks (polite / normal / aggressive):")
+        fmt.Println("  S-001        SQL injection (error-based + differential)")
+        fmt.Println("  X-001        XSS / reflection checks")
         fmt.Println("  T-001        Path traversal / LFI")
         fmt.Println("  R-001        Open redirect")
         fmt.Println("  I-001        Server-side template injection (SSTI)")
+        fmt.Println("  M-001        HTTP method tampering")
+        fmt.Println("  B-001        Backup file exposure (common backup extensions)")
+        fmt.Println("  SS-001       SSRF via cloud metadata endpoints")
+        fmt.Println("  S-002        Blind SQL injection (time-based)        [-A only]")
         fmt.Println("  C-002        OS command injection (time-based)       [-A only]")
-        fmt.Println("  E-001        Searchsploit enrichment")
+        fmt.Println("")
+        fmt.Println("  Post-scan:")
+        fmt.Println("  E-001        Searchsploit enrichment (polite=off, aggressive=on)")
+        fmt.Println("  OOB-001      Out-of-band callback correlation         [--oob only]")
+        fmt.Println("  CH-xxx       Attack chain correlation (runs after Phase 2)")
         fmt.Println("")
         fmt.Println("Custom checks:")
         fmt.Println("  Use --signatures to load YAML checks/templates.")

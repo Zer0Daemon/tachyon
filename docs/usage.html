@@ -315,6 +315,74 @@
       .profile-grid { grid-template-columns: 1fr; }
       .hero .quickstart { grid-template-columns: 1fr; }
     }
+
+    /* ── Search ── */
+    #search-wrap {
+      padding: 0 12px 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    #search-wrap .search-inner {
+      display: flex;
+      align-items: center;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0 8px;
+      gap: 6px;
+      transition: border-color 0.15s;
+    }
+    #search-wrap .search-inner:focus-within { border-color: var(--accent); }
+    #search-wrap .search-icon {
+      color: var(--muted);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      pointer-events: none;
+    }
+    #search-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-size: 13px;
+      padding: 7px 0;
+      outline: none;
+    }
+    #search-input::placeholder { color: var(--muted); }
+    #search-wrap .search-clear {
+      flex-shrink: 0;
+      color: var(--muted);
+      font-size: 14px;
+      cursor: pointer;
+      display: none;
+      background: none;
+      border: none;
+      line-height: 1;
+      padding: 2px;
+    }
+    #search-wrap .search-clear:hover { color: var(--text); }
+    .search-hidden { display: none !important; }
+    .search-no-results {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 12px 0 4px;
+      display: none;
+    }
+    mark {
+      background: #3a2e00;
+      color: #ffc107;
+      border-radius: 2px;
+      padding: 0 1px;
+    }
+    #search-count {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 5px;
+      min-height: 16px;
+      text-align: center;
+    }
   </style>
 </head>
 <body>
@@ -325,6 +393,14 @@
     <span>Security Scanner</span>
     <h1>Tachyon</h1>
     <p>Complete Usage Reference</p>
+  </div>
+  <div id="search-wrap">
+    <div class="search-inner">
+      <svg class="search-icon" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="search-input" type="search" placeholder="Search flags, checks…" autocomplete="off" spellcheck="false" />
+      <button class="search-clear" id="search-clear" title="Clear search">✕</button>
+    </div>
+    <div id="search-count"></div>
   </div>
   <nav>
     <div class="group-label">Getting Started</div>
@@ -346,6 +422,7 @@
 
     <div class="group-label">Network &amp; Output</div>
     <a href="#network">Network Options</a>
+    <a href="#oob">Out-of-Band (OOB)</a>
     <a href="#web-ui">Web UI</a>
     <a href="#checks">Built-in Checks</a>
     <a href="#output-formats">Output Formats</a>
@@ -494,7 +571,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">500 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
         </div>
-        <p>No active injection checks. Header fingerprinting, version auditing, git exposure, and email harvesting only. Zero payloads in logs.</p>
+        <p>No active injection checks (Phase 2 skipped). Phase 1 recon runs: W-001, H-000, V-000, G-001, CR-001, K-001, J-001, C-001, D-001. Zero payloads in logs.</p>
         <pre>tachyon --target https://example.com -X</pre>
       </div>
       <div class="profile-card polite">
@@ -507,7 +584,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">2,000 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
         </div>
-        <p>Active checks at a conservative rate. Time-based blind probes excluded. Checks: S-001, XSS, T-001, R-001, I-001.</p>
+        <p>Active checks at a conservative rate. Time-based blind probes excluded. Phase 1: W-001, H-000, V-000, G-001, CR-001, K-001, J-001. Phase 2: S-001, X-001, T-001, R-001, I-001, M-001, B-001, SS-001.</p>
         <pre>tachyon --target https://staging.example.com -P</pre>
       </div>
       <div class="profile-card normal">
@@ -520,7 +597,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">10,000 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">10 min</span></div>
         </div>
-        <p>Default when no profile flag is passed. Same checks as polite, higher concurrency and rate. Email harvester on by default.</p>
+        <p>Default when no profile flag is passed. Same Phase 1 + Phase 2 checks as polite, higher concurrency and rate. Email harvester on by default.</p>
         <pre>tachyon --target https://example.com</pre>
       </div>
       <div class="profile-card aggressive">
@@ -533,7 +610,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">100,000 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">15 min</span></div>
         </div>
-        <p>All checks including S-002 (blind SQLi) and C-002 (OS command injection). Searchsploit enabled. Crawl level 4 (full exhaustive). Noisy — will appear in WAF logs.</p>
+        <p>All checks enabled. Phase 2 adds S-002 (blind SQLi) and C-002 (OS command injection) on top of the normal set. Searchsploit enabled. Crawl level 4 (full exhaustive). Noisy — will appear in WAF logs.</p>
         <pre>tachyon --target https://testlab.example.com -A</pre>
       </div>
     </div>
@@ -828,6 +905,55 @@ tachyon --target https://internal.example.com --useproxy http://proxy.corp.examp
   </section>
 
   <!-- ══════════════════════════════════════════════
+       OOB
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="oob">
+    <h2 class="section-title"><span class="section-icon">📡</span>Out-of-Band (OOB) Detection</h2>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">OOB detection catches blind vulnerabilities that produce no visible response — the target makes an outbound DNS or HTTP call to a listener you control. <strong>OOB is disabled by default.</strong> Enable it with <code>--oob</code> and supply an OOB domain.</p>
+
+    <div class="banner warn">
+      <span class="icon">⚠</span>
+      <span>Tachyon does not bundle an OOB backend. You must bring your own listener — e.g. <strong>Interactsh</strong> (<code>interactsh-client</code>), <strong>Burp Collaborator</strong>, or a self-hosted DNS server. Point <code>--oob-domain</code> at its wildcard domain.</span>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--oob</span></div>
+      <div class="flag-desc">Enables OOB callback injection. When set, active checks (S-001, I-001, SS-001, X-001, C-002) mint unique per-probe subdomains and inject them into payloads. Any DNS or HTTP interaction that resolves back to your listener is correlated and reported as an <code>OOB-001</code> finding. <strong>Default: off.</strong></div>
+      <div class="use-case"><strong>Use case:</strong> Blind SQLi, blind SSTI, out-of-band SSRF, and DNS-pingback XSS that produce no in-band indicator.</div>
+      <pre><span class="comment"># Enable OOB with an Interactsh domain</span>
+tachyon --target https://example.com --oob --oob-domain abc123.oast.pro</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--oob-domain &lt;domain&gt;</span></div>
+      <div class="flag-desc">The wildcard domain your OOB listener owns. Tachyon appends a unique probe ID as a subdomain for each payload: <code>&lt;probe-id&gt;.&lt;oob-domain&gt;</code>. When the target's DNS resolver or HTTP client follows the injected URL, the interaction is correlated back to the originating check and parameter.</div>
+      <pre><span class="comment"># Interactsh self-hosted example</span>
+tachyon --target https://example.com -A --oob --oob-domain my-interact.sh.example.net</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--oob-grace &lt;duration&gt;</span></div>
+      <div class="flag-desc">How long to wait after Phase 2 finishes before closing the OOB listener and building the final report. Late DNS resolutions and HTTP callbacks can arrive seconds after the triggering request. Default: <code>10s</code>.</div>
+      <div class="use-case"><strong>Use case:</strong> Increase to <code>30s</code> or <code>60s</code> for targets behind CDNs or load balancers with high DNS TTLs.</div>
+      <pre>tachyon --target https://example.com --oob --oob-domain xyz.oast.fun --oob-grace 30s</pre>
+    </div>
+
+    <div class="scenario" style="margin-top:16px">
+      <h3>How OOB correlation works</h3>
+      <div class="scenario-label">End-to-end flow for a blind SSRF probe</div>
+      <pre><span class="comment"># 1. SS-001 mints a payload:  http://&lt;probe-id&gt;.xyz.oast.fun/
+# 2. Tachyon injects it into a URL parameter and fires the request
+# 3. Target's backend fetches the injected URL → DNS lookup hits your listener
+# 4. Listener records the interaction and correlates probe-id → (SS-001, /api/fetch, url=...)
+# 5. After oob-grace window, Tachyon drains interactions → OOB-001 finding emitted
+tachyon --target https://example.com -A \
+  --oob --oob-domain xyz.oast.fun \
+  --oob-grace 20s \
+  --output pentest-html --output-file report.html</span></pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
        WEB UI
   ══════════════════════════════════════════════ -->
   <section class="section" id="web-ui">
@@ -884,47 +1010,72 @@ tachyon --web --bind 0.0.0.0</pre>
   ══════════════════════════════════════════════ -->
   <section class="section" id="checks">
     <h2 class="section-title"><span class="section-icon">🛡️</span>Built-in Check Reference</h2>
-    <p style="color:var(--muted);font-size:14px;margin-bottom:16px">Run <code>tachyon --list-plugins</code> to print the full list at any time.</p>
+    <p style="color:var(--muted);font-size:14px;margin-bottom:16px">Run <code>tachyon --list-plugins</code> to print the full list at any time. Phase 1 checks run for every profile (including stealth). Phase 2 checks require polite or higher.</p>
+
+    <p style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin-bottom:10px">Phase 1 — Recon &amp; Discovery (all profiles)</p>
     <div class="tbl-wrap">
       <table>
-        <thead><tr><th>ID</th><th>Name</th><th>Profile</th><th>Description</th></tr></thead>
+        <thead><tr><th>ID</th><th>Name</th><th>Description</th></tr></thead>
         <tbody>
           <tr>
-            <td><span class="check-id">H-001 / H-002</span></td>
-            <td>Header Fingerprint</td>
-            <td>All</td>
-            <td>Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP), and information leakage.</td>
+            <td><span class="check-id">W-001</span></td>
+            <td>WAF Detection</td>
+            <td>Identifies Web Application Firewalls by probing for characteristic response headers, status codes, and body patterns. Findings inform probe selection for subsequent checks.</td>
           </tr>
           <tr>
-            <td><span class="check-id">V-*</span></td>
+            <td><span class="check-id">H-000</span></td>
+            <td>Header Fingerprint</td>
+            <td>Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP, Permissions-Policy), and information leakage.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">V-000</span></td>
             <td>Version Audit</td>
-            <td>All</td>
-            <td>Compares detected software versions (web server, frameworks, libraries) against a known-vulnerable version database. Flags outdated software.</td>
+            <td>Compares detected software versions (web server, frameworks, libraries) against a known-vulnerable version database. Flags outdated or CVE-affected components.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">G-001</span></td>
+            <td>Git Exposure</td>
+            <td>Checks whether <code>/.git/</code> is publicly accessible, allowing source code and commit history to be downloaded.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">CR-001</span></td>
+            <td>CORS Misconfiguration</td>
+            <td>Tests for overly permissive Cross-Origin Resource Sharing policies (e.g., reflected Origin, <code>null</code> origin, credentials combined with wildcard). Enabled by default for all profiles.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">K-001</span></td>
+            <td>Cookie Flags</td>
+            <td>Checks session and authentication cookies for missing <code>HttpOnly</code>, <code>Secure</code>, and <code>SameSite</code> attributes that leave them exposed to XSS or network interception. Enabled by default for all profiles.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">J-001</span></td>
+            <td>JWT Weaknesses</td>
+            <td>Analyzes JWT tokens found in cookies and headers for common weaknesses: <code>alg:none</code> bypass, weak HMAC secrets, expired tokens accepted, and missing signature validation. Enabled by default for all profiles.</td>
           </tr>
           <tr>
             <td><span class="check-id">C-001</span></td>
             <td>Crawl Seed Extraction</td>
-            <td>All</td>
-            <td>Extracts links, form actions, JS-referenced endpoints, and API paths to feed into active checks. Receives every D-001 hit as an additional seed. Not a vulnerability check — builds the attack surface.</td>
+            <td>Extracts links, form actions, JS-referenced endpoints, and API paths to feed into active checks. Receives every D-001 hit as an additional seed. Builds the attack surface, not a vulnerability check itself.</td>
           </tr>
           <tr>
             <td><span class="check-id">C-003</span></td>
             <td>Email Harvester</td>
-            <td>All (except polite default)</td>
             <td>Regex-scrapes HTML and JS bundles the crawler already fetched for email addresses. Zero extra HTTP requests. Emitted as C-003 findings in a dedicated HARVESTED EMAILS report section. Controlled via <code>--email</code> / <code>--no-email</code>.</td>
           </tr>
           <tr>
             <td><span class="check-id">D-001</span></td>
             <td>Path Discovery</td>
-            <td>All</td>
             <td>Brute-forces common paths, sensitive files, and VCS metadata (<code>.git/HEAD</code>, <code>.env</code>, <code>.DS_Store</code>, <code>web.config</code>, etc.) using the built-in wordlist plus <code>--wordlist</code> additions. Hits are recursively fed back into C-001.</td>
           </tr>
-          <tr>
-            <td><span class="check-id">G-001</span></td>
-            <td>Git Exposure</td>
-            <td>All</td>
-            <td>Checks whether <code>/.git/</code> is publicly accessible, allowing source code and commit history to be downloaded.</td>
-          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin:24px 0 10px">Phase 2 — Active Vulnerability Checks (polite / normal / aggressive)</p>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>ID</th><th>Name</th><th>Profile</th><th>Description</th></tr></thead>
+        <tbody>
           <tr>
             <td><span class="check-id">S-001</span></td>
             <td>SQL Injection</td>
@@ -932,13 +1083,7 @@ tachyon --web --bind 0.0.0.0</pre>
             <td>Tests discovered parameters for SQL injection using error-based and differential (boolean) techniques. Covers GET/POST parameters and common injection points.</td>
           </tr>
           <tr>
-            <td><span class="check-id">S-002</span></td>
-            <td>Blind SQL Injection</td>
-            <td><strong>Aggressive only</strong></td>
-            <td>Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. Uses multi-trial median RTT with control probes to filter jitter.</td>
-          </tr>
-          <tr>
-            <td><span class="check-id">X-001 / X-010</span></td>
+            <td><span class="check-id">X-001</span></td>
             <td>XSS / Reflection</td>
             <td>Polite+</td>
             <td>Tests parameters for reflected XSS and general reflection. Includes payload bypass variations and double-stage confirmation with unique markers.</td>
@@ -962,16 +1107,58 @@ tachyon --web --bind 0.0.0.0</pre>
             <td>Tests parameters for Server-Side Template Injection by injecting arithmetic syntax for Jinja2, Twig, FreeMarker, Velocity, and other engines.</td>
           </tr>
           <tr>
+            <td><span class="check-id">M-001</span></td>
+            <td>HTTP Method Tampering</td>
+            <td>Polite+</td>
+            <td>Tests endpoints with non-standard HTTP verbs (PUT, DELETE, PATCH, OPTIONS, TRACE) to find method-level access control bypasses or unintended behaviors. Enabled by default for all non-stealth profiles.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">B-001</span></td>
+            <td>Backup File Exposure</td>
+            <td>Polite+</td>
+            <td>Probes for common backup file patterns (<code>.bak</code>, <code>~</code>, <code>.old</code>, <code>.orig</code>, <code>.copy</code>, etc.) derived from discovered paths. Exposed backup files often contain source code or credentials. Enabled by default for all non-stealth profiles.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">SS-001</span></td>
+            <td>SSRF — Cloud Metadata</td>
+            <td>Polite+</td>
+            <td>Injects cloud metadata service URLs (AWS IMDSv1/v2, GCP, Azure) into URL and path parameters to detect Server-Side Request Forgery. Enabled by default for all non-stealth profiles.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">S-002</span></td>
+            <td>Blind SQL Injection</td>
+            <td><strong>Aggressive only</strong></td>
+            <td>Time-based blind SQLi probes. Introduces deliberate delays to infer injection without visible errors. Uses multi-trial median RTT with control probes to filter jitter.</td>
+          </tr>
+          <tr>
             <td><span class="check-id">C-002</span></td>
             <td>OS Command Injection</td>
             <td><strong>Aggressive only</strong></td>
             <td>Time-based OS command injection probes using shell metacharacters and delay payloads for both POSIX and Windows targets. Statistical RTT filtering to reduce false positives.</td>
           </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--muted);margin:24px 0 10px">Post-scan</p>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>ID</th><th>Name</th><th>Description</th></tr></thead>
+        <tbody>
           <tr>
             <td><span class="check-id">E-001</span></td>
             <td>Searchsploit Enrichment</td>
-            <td>Aggressive default</td>
-            <td>Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings.</td>
+            <td>Cross-references identified software/versions against the local ExploitDB/Searchsploit database and appends known exploit references to findings. On by default for aggressive; off for polite/normal; toggle with <code>--searchsploit</code> / <code>--no-searchsploit</code>.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">OOB-001</span></td>
+            <td>Out-of-Band Callback</td>
+            <td>Correlates DNS/HTTP callbacks received at an OOB listener back to the originating probe. Only fires when <code>--oob</code> is set. See the <a href="#oob" style="color:var(--accent)">OOB section</a> for setup details.</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">CH-xxx</span></td>
+            <td>Attack Chain Correlation</td>
+            <td>Runs after Phase 2 and searchsploit enrichment. Correlates multiple findings into composite attack narratives (e.g., git-exposure + path-traversal = source-plus-LFI chain). Only emits when at least two related findings exist.</td>
           </tr>
         </tbody>
       </table>
@@ -1125,7 +1312,7 @@ tachyon --web --bind 0.0.0.0</pre>
 </main>
 
 <script>
-  // Highlight active sidebar link on scroll
+  // ── Scroll-spy ──────────────────────────────────────────────
   const links = document.querySelectorAll('#sidebar nav a');
   const sections = [...links].map(l => document.querySelector(l.getAttribute('href')));
   const obs = new IntersectionObserver(entries => {
@@ -1138,6 +1325,105 @@ tachyon --web --bind 0.0.0.0</pre>
     });
   }, { rootMargin: '-20% 0px -70% 0px' });
   sections.forEach(s => s && obs.observe(s));
+
+  // ── Search ───────────────────────────────────────────────────
+  const searchInput  = document.getElementById('search-input');
+  const searchClear  = document.getElementById('search-clear');
+  const searchCount  = document.getElementById('search-count');
+
+  // Elements that represent a single searchable "card" or row
+  const CARD_SELECTORS = '.flag-card, .profile-card, .scenario, tbody tr';
+
+  // Store original innerHTML for every searchable card so we can restore it
+  const originals = new Map();
+  document.querySelectorAll(CARD_SELECTORS).forEach(el => {
+    originals.set(el, el.innerHTML);
+  });
+
+  // Also store section titles for no-results notices
+  const allSections = document.querySelectorAll('section.section');
+  allSections.forEach(sec => {
+    const notice = document.createElement('p');
+    notice.className = 'search-no-results';
+    notice.textContent = 'No results in this section.';
+    sec.appendChild(notice);
+  });
+
+  function escapeRe(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  // Highlight query inside HTML string without breaking tags
+  function highlightHtml(html, re) {
+    return html.replace(/(<[^>]+>)|([^<]+)/g, (m, tag, text) => {
+      if (tag) return tag;
+      return text.replace(re, '<mark>$&</mark>');
+    });
+  }
+
+  function doSearch(raw) {
+    const query = raw.trim();
+    searchClear.style.display = query ? 'block' : 'none';
+
+    // Restore originals first (remove old highlights)
+    originals.forEach((html, el) => { el.innerHTML = html; });
+
+    if (!query) {
+      // Show everything
+      originals.forEach((_, el) => el.classList.remove('search-hidden'));
+      allSections.forEach(sec => {
+        sec.querySelector('.search-no-results').style.display = 'none';
+      });
+      searchCount.textContent = '';
+      return;
+    }
+
+    const re = new RegExp(escapeRe(query), 'gi');
+    let totalVisible = 0;
+
+    originals.forEach((html, el) => {
+      const matches = el.textContent.match(re);
+      if (matches) {
+        el.classList.remove('search-hidden');
+        el.innerHTML = highlightHtml(html, re);
+        totalVisible++;
+      } else {
+        el.classList.add('search-hidden');
+      }
+    });
+
+    // Per-section no-results notice
+    allSections.forEach(sec => {
+      const cards = sec.querySelectorAll(CARD_SELECTORS);
+      const anyVisible = [...cards].some(c => !c.classList.contains('search-hidden'));
+      sec.querySelector('.search-no-results').style.display = anyVisible ? 'none' : 'block';
+    });
+
+    searchCount.textContent = totalVisible
+      ? `${totalVisible} result${totalVisible === 1 ? '' : 's'}`
+      : 'No results';
+  }
+
+  searchInput.addEventListener('input', () => doSearch(searchInput.value));
+
+  searchClear.addEventListener('click', () => {
+    searchInput.value = '';
+    doSearch('');
+    searchInput.focus();
+  });
+
+  // Keyboard shortcut: / focuses the search box
+  document.addEventListener('keydown', e => {
+    if (e.key === '/' && document.activeElement !== searchInput) {
+      e.preventDefault();
+      searchInput.focus();
+    }
+    if (e.key === 'Escape' && document.activeElement === searchInput) {
+      searchInput.value = '';
+      doSearch('');
+      searchInput.blur();
+    }
+  });
 </script>
 </body>
 </html>
