@@ -84,18 +84,21 @@ func TestParseArgs_ProfileAggressiveAlias(t *testing.T) {
 }
 
 func TestParseArgs_ProfileSafe(t *testing.T) {
+	// `safe` is a legacy alias for `stealth`. Both --profile safe and
+	// -S should resolve to stealth with the stealth profile's defaults
+	// (5 threads, 2 rps, 500 req budget).
 	cfg, err := ParseArgs([]string{"--target", "http://example.com", "--profile", "safe"})
 	if err != nil {
 		t.Fatalf("ParseArgs error: %v", err)
 	}
-	if cfg.Profile != "safe" {
-		t.Fatalf("expected safe profile, got %q", cfg.Profile)
+	if cfg.Profile != "stealth" {
+		t.Fatalf("expected safe profile to alias to stealth, got %q", cfg.Profile)
 	}
-	if cfg.RPS != 5 {
-		t.Fatalf("expected safe profile rps=5, got %v", cfg.RPS)
+	if cfg.RPS != 2 {
+		t.Fatalf("expected stealth-alias rps=2, got %v", cfg.RPS)
 	}
-	if cfg.Threads != 15 {
-		t.Fatalf("expected safe profile threads=15, got %d", cfg.Threads)
+	if cfg.Threads != 5 {
+		t.Fatalf("expected stealth-alias threads=5, got %d", cfg.Threads)
 	}
 }
 

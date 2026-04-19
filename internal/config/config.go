@@ -17,6 +17,11 @@ type RuntimeConfig struct {
 	Timeout     time.Duration
 	Output      string
 	OutputPath  string
+	// OutputFormat / OutputFile drive the new dual-output mode.
+	// When either is set, the text UI is still rendered to stdout
+	// and the requested formatted report is silently written to the file.
+	OutputFormat string
+	OutputFile   string
 	RPS         float64
 	MaxRequests int64
 	Signatures  string
@@ -83,6 +88,16 @@ type RuntimeConfig struct {
 	// out_of_scope / authenticated_params / auth_required_paths.
 	// Empty means no scope restrictions.
 	ScopeFile string
+
+	// CrawlLevel controls how aggressively the same-host crawler
+	// walks the target:
+	//   0  unset (falls back to profile default — normal=2, -A=4)
+	//   1  shallow  (depth=1,  pages=10)
+	//   2  standard (depth=2,  pages=40)   — default for normal
+	//   3  deep     (depth=4,  pages=200)
+	//   4  full     (depth=999, pages=10000) — same-host exhaustive
+	// Settable via --crawl1/--crawl2/--crawl3/--crawl4.
+	CrawlLevel int
 }
 
 type stringList []string
@@ -124,6 +139,8 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.IntVar(&cfg.Threads, "threads", cfg.Threads, "")
 	fs.StringVar(&timeoutRaw, "timeout", "30s", "")
 	fs.StringVar(&outputRaw, "output", cfg.Output, "")
+	fs.StringVar(&cfg.OutputFormat, "output-format", "", "")
+	fs.StringVar(&cfg.OutputFile, "output-file", "", "")
 	fs.Float64Var(&cfg.RPS, "rps", 0, "")
 	fs.Int64Var(&cfg.MaxRequests, "max-requests", 0, "")
 	fs.StringVar(&cfg.Signatures, "signatures", "", "")
@@ -194,6 +211,14 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.BoolVar(&profilePolite, "P", false, "")
 	fs.BoolVar(&profileStealth, "X", false, "") // X for steaXth — lowercase -x clashes with curl-style
 
+	// Crawl level selection — mutually exclusive, highest wins.
+	var crawl1, crawl2, crawl3, crawl4 bool
+	fs.BoolVar(&crawl1, "crawl1", false, "")
+	fs.BoolVar(&crawl2, "crawl2", false, "")
+	fs.BoolVar(&crawl3, "crawl3", false, "")
+	fs.BoolVar(&crawl4, "crawl4", false, "")
+	fs.IntVar(&cfg.CrawlLevel, "crawl-level", 0, "")
+
 	// Compatibility shorthand aliases
 	fs.StringVar(&host, "host+", "", "")
 	fs.StringVar(&urlAlias, "url+", "", "")
@@ -244,6 +269,22 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	cfg.OutputPath = strings.TrimSpace(outputRaw)
 	cfg.Output = mapFormat(outputRaw, formatRaw)
 
+	// Dual-output flags: --output-format / --output-file.
+	// If either is set, we run in dual-output mode (text UI on stdout +
+	// formatted report to disk). Normalize them here so the scanner
+	// layer can treat them as fully populated.
+	cfg.OutputFormat = strings.TrimSpace(cfg.OutputFormat)
+	cfg.OutputFile = strings.TrimSpace(cfg.OutputFile)
+	if cfg.OutputFormat != "" || cfg.OutputFile != "" {
+		if cfg.OutputFormat == "" {
+			// Infer from file extension; fall back to text.
+			cfg.OutputFormat = mapOneFormat(extOf(cfg.OutputFile))
+		} else {
+			cfg.OutputFormat = mapOneFormat(cfg.OutputFormat)
+		}
+		cfg.OutputFile = resolveOutputFile(cfg.OutputFile, cfg.OutputFormat)
+	}
+
 	cfg.OptionOverrides = optionOverrides
 	cfg.AddHeaders = addHeaders
 	cfg.AuthHeaders = authHeaders
@@ -287,6 +328,24 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	applyProfileDefaults(&cfg)
 	if noSearchsploit {
 		cfg.Searchsploit = false
+	}
+
+	// Resolve crawl level. Explicit --crawlN wins over --crawl-level;
+	// the highest N wins if multiple short flags are passed. If none
+	// are set, leave CrawlLevel=0 so the scanner can apply a
+	// profile-aware default (normal=2, aggressive=4).
+	switch {
+	case crawl4:
+		cfg.CrawlLevel = 4
+	case crawl3:
+		cfg.CrawlLevel = 3
+	case crawl2:
+		cfg.CrawlLevel = 2
+	case crawl1:
+		cfg.CrawlLevel = 1
+	}
+	if cfg.CrawlLevel < 0 || cfg.CrawlLevel > 4 {
+		return cfg, fmt.Errorf("invalid --crawl-level %d (expected 0-4)", cfg.CrawlLevel)
 	}
 
 	// Global auth profile + auth flag merging.
@@ -514,6 +573,56 @@ func mapFormat(outputRaw, formatRaw string) string {
 	return mapOneFormat(out)
 }
 
+// extOf returns the lowercase extension (no leading dot) of a path, or "".
+func extOf(path string) string {
+	path = strings.TrimSpace(path)
+	i := strings.LastIndex(path, ".")
+	if i < 0 || i == len(path)-1 {
+		return ""
+	}
+	// Don't treat "." in a directory component as an extension.
+	if j := strings.LastIndexAny(path, "/\\"); j > i {
+		return ""
+	}
+	return strings.ToLower(path[i+1:])
+}
+
+// resolveOutputFile normalizes the --output-file argument. Empty, ".",
+// or a trailing-slash directory gets expanded to "<dir>/tachyon-report.<ext>".
+func resolveOutputFile(path, format string) string {
+	ext := formatExt(format)
+	p := strings.TrimSpace(path)
+	if p == "" || p == "." {
+		return "./tachyon-report." + ext
+	}
+	if strings.HasSuffix(p, "/") || strings.HasSuffix(p, "\\") {
+		return strings.TrimRight(p, "/\\") + "/tachyon-report." + ext
+	}
+	return p
+}
+
+// formatExt returns the filename extension associated with a format token.
+func formatExt(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		return "json"
+	case "xml":
+		return "xml"
+	case "csv":
+		return "csv"
+	case "sarif":
+		return "sarif"
+	case "html":
+		return "html"
+	case "pentest-html", "report-html":
+		return "html"
+	case "pentest-md", "pentest-markdown", "report-md":
+		return "md"
+	default:
+		return "txt"
+	}
+}
+
 func mapOneFormat(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "txt", "text":
@@ -530,6 +639,10 @@ func mapOneFormat(v string) string {
 		return "json"
 	case "sarif":
 		return "sarif"
+	case "md", "markdown", "pentest-md", "pentest-markdown", "report-md":
+		return "pentest-md"
+	case "pentest-html", "report-html":
+		return "pentest-html"
 	default:
 		return "text"
 	}

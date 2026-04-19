@@ -6,10 +6,25 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Zer0Daemon/tachyon/internal/report/references"
 	"github.com/Zer0Daemon/tachyon/types"
 )
 
-// BakeResults normalizes, deduplicates, merges, and sorts findings before output.
+// BakeResults normalizes, deduplicates, merges, sorts, AND enriches
+// findings with round-5 additions: per-finding PoC reproduction,
+// context-aware severity calibration, and curated external references.
+//
+// Order matters:
+//
+//   1. Normalize       — strip whitespace, fill empty URLs, etc.
+//   2. Dedupe + merge  — collapse identical findings
+//   3. Cluster         — group reflection-XSS etc. under root causes
+//   4. Enrich          — severity calibration + references + PoC
+//   5. Sort            — by calibrated severity, then ID, then URL
+//
+// Enrichment happens AFTER clustering so the cluster-merged finding
+// gets the PoC built from its representative request, not from the
+// first component.
 func BakeResults(in types.Results) types.Results {
 	out := in
 	if len(in.Findings) == 0 {
@@ -33,6 +48,11 @@ func BakeResults(in types.Results) types.Results {
 	}
 	out.Findings = clusterFindings(out.Findings)
 
+	// --- Round-5 enrichment pass ---
+	for i := range out.Findings {
+		out.Findings[i] = enrichFinding(out.Findings[i])
+	}
+
 	sort.Slice(out.Findings, func(i, j int) bool {
 		a := out.Findings[i]
 		b := out.Findings[j]
@@ -50,6 +70,57 @@ func BakeResults(in types.Results) types.Results {
 
 	return out
 }
+
+// enrichFinding applies the three round-5 enhancements. Each step
+// is independent — if references has no entry for this check, we
+// simply skip that part without affecting the others.
+func enrichFinding(f types.Finding) types.Finding {
+	// 1. Severity calibration (may change f.Severity, records original).
+	newSev, original := CalibrateSeverity(f)
+	if original != "" {
+		f.SeverityOriginal = original
+	}
+	f.Severity = newSev
+
+	// 2. External references + impact narrative + enhanced remediation.
+	if info := references.Lookup(f.VulnerabilityID); info.Impact != "" || len(info.References) > 0 {
+		if info.Impact != "" || info.CVSSBase > 0 {
+			f.Impact = &types.Impact{
+				Summary:  info.Impact,
+				CVSSBase: info.CVSSBase,
+			}
+		}
+		if len(info.References) > 0 {
+			// Avoid duplicates if an earlier check already populated some.
+			seen := map[string]struct{}{}
+			for _, r := range f.References {
+				seen[r.URL] = struct{}{}
+			}
+			for _, r := range info.References {
+				if _, ok := seen[r.URL]; ok {
+					continue
+				}
+				f.References = append(f.References, r)
+			}
+		}
+		// Prefer the richer reference-pack remediation when the check
+		// only supplied a one-liner.
+		if info.Remediation != "" && len(f.Remediation) < len(info.Remediation) {
+			f.Remediation = info.Remediation
+		}
+	}
+
+	// 3. Reproduction artefacts (curl + raw HTTP + expected indicator).
+	if repro := BuildReproduction(f); repro != nil {
+		f.Repro = repro
+	}
+
+	return f
+}
+
+// ---------------------------------------------------------------------------
+// Everything below this line is the pre-round-5 baking code, unchanged.
+// ---------------------------------------------------------------------------
 
 func clusterFindings(in []types.Finding) []types.Finding {
 	if len(in) == 0 {
@@ -80,7 +151,6 @@ func clusterFindings(in []types.Finding) []types.Finding {
 
 func clusterKey(f types.Finding) (string, bool) {
 	id := strings.ToUpper(strings.TrimSpace(f.VulnerabilityID))
-	// Cluster repeated reflected-path error-page XSS as one global issue.
 	if id == "X-001" && looksLikePathReflectionXSS(f) {
 		return "X-001:path-reflection-error-page", true
 	}
@@ -118,12 +188,11 @@ func mergeCluster(cluster string, group []types.Finding) types.Finding {
 	base.Description = "Global Issue: Path Reflection XSS (found on " + strconv.Itoa(len(urls)) + " endpoints)"
 	base.Verification.Method = strings.Trim(base.Verification.Method+"+clustered-root-cause", "+")
 
-	// Keep concise evidence: one summary + up to 3 representative evidence entries.
 	summary := types.Evidence{
-		Step:   "summary",
-		Title:  "Cluster Summary",
-		URL:    base.Request.URL,
-		Notes:  "root_cause=path-reflection-error-page affected_endpoints=" + strconv.Itoa(len(urls)),
+		Step:    "summary",
+		Title:   "Cluster Summary",
+		URL:     base.Request.URL,
+		Notes:   "root_cause=path-reflection-error-page affected_endpoints=" + strconv.Itoa(len(urls)),
 		Snippet: strings.Join(sampleStrings(urls, 5), ", "),
 	}
 	evOut := []types.Evidence{summary}
@@ -161,7 +230,6 @@ func sampleStrings(in []string, n int) []string {
 	}
 	return in[:n]
 }
-
 
 func normalizeFinding(f types.Finding, target string) types.Finding {
 	f.VulnerabilityID = strings.TrimSpace(f.VulnerabilityID)
@@ -208,7 +276,6 @@ func mergeFinding(a, b types.Finding) types.Finding {
 	if b.Remediation != "" && out.Remediation == "" {
 		out.Remediation = b.Remediation
 	}
-	// Keep strongest verification.
 	if verificationRank(b.Verification.Status) > verificationRank(out.Verification.Status) {
 		out.Verification.Status = b.Verification.Status
 	}
@@ -222,7 +289,6 @@ func mergeFinding(a, b types.Finding) types.Finding {
 		out.Verification.Method = out.Verification.Method + "+" + b.Verification.Method
 	}
 
-	// Merge evidence with dedupe.
 	seen := map[string]struct{}{}
 	ev := make([]types.Evidence, 0, len(a.Evidence)+len(b.Evidence))
 	for _, e := range append(a.Evidence, b.Evidence...) {
@@ -235,7 +301,6 @@ func mergeFinding(a, b types.Finding) types.Finding {
 	}
 	out.Evidence = ev
 
-	// Keep earliest discovery time.
 	if out.TimeDiscovered.IsZero() || (!b.TimeDiscovered.IsZero() && b.TimeDiscovered.Before(out.TimeDiscovered)) {
 		out.TimeDiscovered = b.TimeDiscovered
 	}
@@ -275,4 +340,3 @@ func severityRank(sev string) int {
 		return 6
 	}
 }
-

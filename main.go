@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/Zer0Daemon/tachyon/internal/config"
 )
@@ -130,14 +131,20 @@ func main() {
 
 	printBanner()
 
-	// 4. Verbose Initialization Logging
+	// Startup summary. Compact block printed before the scan begins;
+	// --verbose adds a longer detail line underneath.
+	fmt.Printf("\n  Target    %s\n", cfg.Target)
+	fmt.Printf("  Profile   %s\n", config.ProfileDescription(cfg.Profile))
+	authMode := "none"
+	if len(cfg.AddHeaders) > 0 || cfg.Cookie != "" || cfg.BearerToken != "" || cfg.AuthProfile != "" {
+		authMode = "configured"
+	}
+	fmt.Printf("  Auth      %s\n", authMode)
+	fmt.Printf("  Est. time %s\n\n", estimateScanDuration(cfg))
+
 	if cfg.Verbose {
-		log.Printf("[INFO] Starting Tachyon scan against: %s\n", cfg.Target)
-		authMode := "off"
-		if len(cfg.AddHeaders) > 0 {
-			authMode = "on"
-		}
-		log.Printf("[INFO] Configuration -> Threads: %d | Timeout: %s | Output: %s | RPS: %.2f | MaxRequests: %d | Auth: %s\n", cfg.Threads, cfg.Timeout, cfg.Output, cfg.RPS, cfg.MaxRequests, authMode)
+		log.Printf("threads=%d timeout=%s rps=%.1f max-requests=%d output=%s",
+			cfg.Threads, cfg.Timeout, cfg.RPS, cfg.MaxRequests, cfg.Output)
 	}
 
 	err = RunScannerWithConfig(context.Background(), cfg)
@@ -146,7 +153,7 @@ func main() {
 	}
 
 	if cfg.Verbose {
-		log.Println("Scan completed successfully.")
+		log.Println("Scan completed.")
 	}
 }
 
@@ -160,21 +167,73 @@ Usage:
 
 Core Options:
   --target <url>           Target URL to scan (required), e.g. http://example.com
-  --profile <n>            Scan profile: normal|safe|aggressive (default: normal)
-  --threads <n>            Max worker concurrency across checks/endpoints (default: 50)
-  --timeout <duration>     Total scan timeout, e.g. 30s, 2m, 5m (default: 30s)
-  --output <format>        Output format: text|json|xml|csv|sarif|html (default: text)
+  --profile <n>            Scan profile (default: normal). See Profiles below.
+  --threads <n>            Max worker concurrency (overrides profile default)
+  --timeout <duration>     Total scan timeout, e.g. 30s, 2m, 5m
+  --output <format>        Output format (default: text).
+                           Formats:
+                             text          human-readable terminal output
+                             json          machine-readable findings
+                             xml / csv     interop formats
+                             sarif         code-scanning platforms (GitHub, etc.)
+                             html          analyst dashboard
+                             pentest-md    client-deliverable Markdown report
+                             pentest-html  client-deliverable HTML report (print-ready)
+  --output-format <fmt>    Dual-output: keep the terminal UI on stdout AND
+                           silently write a formatted report to disk.
+                           Accepts the same formats as --output (e.g. json).
+  --output-file <path>     Destination for the dual-output report. Defaults
+                           to ./tachyon-report.<ext> in the current directory;
+                           a trailing-slash directory is also accepted.
   --verbose                Enable phase/config lifecycle logging
   --version                Print Tachyon version and exit
 
-Scan Profile Shortcuts:
-  -N                       Normal profile (baseline defaults)
-  -S                       Safe profile (lower noise/risk)
-  -A                       Aggressive profile (higher coverage/speed, enables searchsploit)
+Profiles:
+  Profiles are opinionated presets for specific use cases. Each one
+  sets its own request budget AND its own active-check set.
+
+  -X  stealth       Passive recon only. NO active injection checks.
+                    Use for: fragile production, bug-bounty first pass,
+                    rate-limited APIs.
+                    Defaults: 5 threads · 2 rps · 500 requests · 5m
+
+  -P  polite        Active checks, conservative rate. No time-based probes.
+                    Use for: authorized assessments on shared staging,
+                    agreed-rate engagements.
+                    Defaults: 15 threads · 8 rps · 2k requests · 5m
+                    Checks:   S-001 + XSS + T-001 + R-001 + I-001
+
+  -N  normal        Balanced everyday scanning (default).
+                    Use for: routine sweeps on targets you control.
+                    Defaults: 50 threads · 30 rps · 10k requests · 10m
+                    Checks:   same as polite
+
+  -A  aggressive    All checks, high concurrency, searchsploit enabled.
+                    Use for: CTFs, internal authorized tests, CI against
+                    disposable targets.
+                    Defaults: 150 threads · 100 rps · 100k requests · 15m
+                    Checks:   all of normal + S-002 blind SQLi + C-002 cmd injection
+
+  Legacy -S is accepted as an alias for -X stealth.
+  Explicit --threads / --rps / --max-requests / --timeout override
+  profile defaults.
 
 Performance / Safety Controls:
   --rps <float>            Global request rate limit (requests/sec). 0 disables.
   --max-requests <n>       Hard cap on total requests for this scan. 0 disables.
+
+Crawler:
+  Controls how deeply the same-host crawler walks the target before
+  handing the discovered URLs to the active vuln checks (SQLi, XSS,
+  traversal, etc). Higher levels discover more attack surface but
+  burn more of the request budget.
+
+  --crawl1                 Shallow  · depth 1  · up to 10 pages
+  --crawl2                 Standard · depth 2  · up to 40 pages   (default)
+  --crawl3                 Deep     · depth 4  · up to 200 pages
+  --crawl4                 Full     · exhaustive same-host crawl
+                           (-A aggressive defaults to --crawl4)
+  --crawl-level <n>        Explicit level 1-4, equivalent to --crawlN.
 
 Detection Extensions:
   --signatures <paths>     Comma-separated signature pack paths (file/dir/glob)
@@ -217,6 +276,51 @@ Legacy Alias Support (selected options):
   -output                 Output file or format token
   -list-plugins           Print built-in check list
 `)
+}
+
+// estimateScanDuration returns a rough upper-bound runtime estimate
+// for the configured scan. It's the lesser of the request-budget
+// window (MaxRequests / RPS) and the hard timeout. Real scans usually
+// finish sooner because not every budget slot is spent, but this gives
+// operators a ceiling they can plan around.
+func estimateScanDuration(cfg config.RuntimeConfig) string {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	est := timeout
+	if cfg.MaxRequests > 0 && cfg.RPS > 0 {
+		byBudget := time.Duration(float64(cfg.MaxRequests)/cfg.RPS) * time.Second
+		if byBudget > 0 && byBudget < est {
+			est = byBudget
+		}
+	}
+	return formatDurationShort(est) + " (upper bound)"
+}
+
+// formatDurationShort renders a duration as "Ns" / "Nm Ms" / "Nh Mm",
+// rounded to whole seconds. Kept compact so it fits on one line of
+// the startup block.
+func formatDurationShort(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
+	secs := int(d.Round(time.Second).Seconds())
+	h := secs / 3600
+	m := (secs % 3600) / 60
+	s := secs % 60
+	switch {
+	case h > 0 && m > 0:
+		return fmt.Sprintf("%dh %dm", h, m)
+	case h > 0:
+		return fmt.Sprintf("%dh", h)
+	case m > 0 && s > 0:
+		return fmt.Sprintf("%dm %ds", m, s)
+	case m > 0:
+		return fmt.Sprintf("%dm", m)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
 }
 
 func printPluginList() {

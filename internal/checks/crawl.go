@@ -30,6 +30,28 @@ func NewCrawlSeeds() *CrawlSeeds {
 	}
 }
 
+// NewCrawlSeedsWithLevel returns a CrawlSeeds tuned to one of the
+// four documented levels. Level 0 is treated as "standard" (same as
+// level 2) so callers can pass an unset config through safely.
+//
+//	1  shallow  depth=1   pages=10    quick look
+//	2  standard depth=2   pages=40    default for most profiles
+//	3  deep     depth=4   pages=200   thorough but bounded
+//	4  full     depth=999 pages=10000 exhaustive same-host crawl (-A default)
+func NewCrawlSeedsWithLevel(level int) *CrawlSeeds {
+	switch level {
+	case 1:
+		return &CrawlSeeds{MaxDepth: 1, MaxPages: 10}
+	case 3:
+		return &CrawlSeeds{MaxDepth: 4, MaxPages: 200}
+	case 4:
+		return &CrawlSeeds{MaxDepth: 999, MaxPages: 10000}
+	default:
+		// 0 or 2
+		return &CrawlSeeds{MaxDepth: 2, MaxPages: 40}
+	}
+}
+
 func (c *CrawlSeeds) ID() string          { return "C-001" }
 func (c *CrawlSeeds) Name() string        { return "Crawl Seeds" }
 func (c *CrawlSeeds) Description() string { return "Extracts endpoints from HTML and probes common API seeds" }

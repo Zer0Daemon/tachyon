@@ -96,11 +96,15 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         if cfg.Verbose {
                 log.Println("Phase 1: Recon and discovery")
         }
+        crawlLevel := resolveCrawlLevel(cfg)
+        if cfg.Verbose {
+                log.Printf("Crawl level: %d (%s)", crawlLevel, describeCrawlLevel(crawlLevel))
+        }
         reconChecks := []engine.Check{
                 checks.NewWAFDetection(),
                 checks.NewHeaderFingerprint(),
                 checks.NewVersionAudit(),
-                checks.NewCrawlSeeds(),
+                checks.NewCrawlSeedsWithLevel(crawlLevel),
                 checks.NewDiscovery(extraDiscoveryPaths),
                 checks.NewGitExposure(),
         }
@@ -168,7 +172,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 if cfg.Verbose {
                         log.Println("Phase 2: skipped (stealth profile — passive recon only)")
                 }
-                return SaveResults(results, cfg.Output, cfg.OutputPath)
+                return saveResultsForConfig(results, cfg)
         }
 
         if cfg.Verbose {
@@ -230,51 +234,85 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 }
         }
 
+        return saveResultsForConfig(results, cfg)
+}
+
+// saveResultsForConfig dispatches to the correct output mode.
+// Dual-output (--output-format / --output-file): text UI to stdout AND
+// the requested formatted report silently written to disk.
+// Legacy mode (--output / -output): a single destination, to file if
+// OutputPath resolves to a real path, otherwise stdout.
+func saveResultsForConfig(results types.Results, cfg config.RuntimeConfig) error {
+        if strings.TrimSpace(cfg.OutputFormat) != "" || strings.TrimSpace(cfg.OutputFile) != "" {
+                return saveDualOutput(results, cfg.OutputFormat, cfg.OutputFile)
+        }
         return SaveResults(results, cfg.Output, cfg.OutputPath)
 }
 
-func SaveResults(results types.Results, format string, outputPath string) error {
+// saveDualOutput renders the text UI to stdout and writes the
+// formatted report to outputFile. Errors from the file write are
+// returned; the stdout render is best-effort.
+func saveDualOutput(results types.Results, format, outputFile string) error {
         results = report.BakeResults(results)
-        w := io.Writer(os.Stdout)
-        var file *os.File
-        var err error
-        if strings.TrimSpace(outputPath) != "" && outputPath != "." && !isLikelyFormatToken(outputPath) {
-                if err := os.MkdirAll(dirOf(outputPath), 0o755); err != nil && dirOf(outputPath) != "." {
-                        return err
-                }
-                file, err = os.Create(outputPath)
-                if err != nil {
-                        return err
-                }
-                defer file.Close()
-                w = file
-        }
+        printTextReport(os.Stdout, results)
 
+        if err := os.MkdirAll(dirOf(outputFile), 0o755); err != nil && dirOf(outputFile) != "." {
+                return err
+        }
+        file, err := os.Create(outputFile)
+        if err != nil {
+                return err
+        }
+        defer file.Close()
+        return writeFormatted(file, results, format)
+}
+
+// writeFormatted renders `results` in the chosen format to w.
+// Assumes results have already been baked.
+func writeFormatted(w io.Writer, results types.Results, format string) error {
         switch format {
         case "json":
                 data, err := results.ToJSON()
                 if err != nil {
                         return err
                 }
-                fmt.Fprintln(w, string(data))
+                _, err = fmt.Fprintln(w, string(data))
+                return err
         case "sarif":
                 data, err := report.ToSARIF(results)
                 if err != nil {
                         return err
                 }
-                fmt.Fprintln(w, string(data))
+                _, err = fmt.Fprintln(w, string(data))
+                return err
         case "html":
                 data, err := report.ToHTML(results)
                 if err != nil {
                         return err
                 }
-                fmt.Fprintln(w, string(data))
+                _, err = fmt.Fprintln(w, string(data))
+                return err
+        case "pentest-html", "report-html":
+                data, err := report.ToPentestHTML(results)
+                if err != nil {
+                        return err
+                }
+                _, err = fmt.Fprintln(w, string(data))
+                return err
+        case "pentest-md", "pentest-markdown", "report-md":
+                data, err := report.ToPentestMarkdown(results)
+                if err != nil {
+                        return err
+                }
+                _, err = fmt.Fprintln(w, string(data))
+                return err
         case "xml":
                 data, err := xml.MarshalIndent(results, "", "  ")
                 if err != nil {
                         return err
                 }
-                fmt.Fprintf(w, "%s%s\n", xml.Header, string(data))
+                _, err = fmt.Fprintf(w, "%s%s\n", xml.Header, string(data))
+                return err
         case "csv":
                 writer := csv.NewWriter(w)
                 writer.Write([]string{"ID", "Severity", "Description"})
@@ -285,8 +323,25 @@ func SaveResults(results types.Results, format string, outputPath string) error 
                 return writer.Error()
         default:
                 printTextReport(w, results)
+                return nil
         }
-        return nil
+}
+
+func SaveResults(results types.Results, format string, outputPath string) error {
+        results = report.BakeResults(results)
+        w := io.Writer(os.Stdout)
+        if strings.TrimSpace(outputPath) != "" && outputPath != "." && !isLikelyFormatToken(outputPath) {
+                if err := os.MkdirAll(dirOf(outputPath), 0o755); err != nil && dirOf(outputPath) != "." {
+                        return err
+                }
+                file, err := os.Create(outputPath)
+                if err != nil {
+                        return err
+                }
+                defer file.Close()
+                w = file
+        }
+        return writeFormatted(w, results, format)
 }
 
 // ---------------------------------------------------------------------------
@@ -559,11 +614,36 @@ func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Findi
                         break
                 }
                 url := fallback(strings.TrimSpace(f.Request.URL), "unknown URL")
-                fmt.Fprintf(w, "    %s↳%s %s\n", st.dim, st.reset, shortURL(url, 90))
+                fmt.Fprintf(w, "    %s↳%s %s\n", st.dim, st.reset, url)
                 if v := verificationLine(st, f.Verification); v != "" {
                         fmt.Fprintf(w, "      %s\n", v)
                 }
                 printEvidence(w, st, f.Evidence)
+
+                // Round-5: show the curl PoC on the FIRST instance only
+                // (avoid repeating identical reproduction lines). Hidden
+                // on chains and findings without a PoC.
+                if idx == 0 && f.Repro != nil && f.Repro.Curl != "" {
+                        fmt.Fprintf(w, "      %sPoC:%s %s\n", st.accent, st.reset, truncate(f.Repro.Curl, 110))
+                }
+        }
+
+        // Refs shown once per group, after the last instance.
+        if len(head.References) > 0 {
+                var refStrs []string
+                for _, ref := range head.References {
+                        if ref.ID != "" {
+                                refStrs = append(refStrs, ref.ID)
+                        } else if ref.Source != "" {
+                                refStrs = append(refStrs, ref.Source)
+                        }
+                        if len(refStrs) >= 4 {
+                                break
+                        }
+                }
+                if len(refStrs) > 0 {
+                        fmt.Fprintf(w, "    %sRef:%s %s\n", st.dim, st.reset, strings.Join(refStrs, " · "))
+                }
         }
 }
 
@@ -803,19 +883,6 @@ func fallback(s, def string) string {
         return s
 }
 
-func shortURL(raw string, max int) string {
-        if max <= 0 || len(raw) <= max {
-                return raw
-        }
-        // Keep protocol+host and tail for quick readability.
-        if max < 20 {
-                return truncate(raw, max)
-        }
-        head := raw[:max/2]
-        tail := raw[len(raw)-max/3:]
-        return head + "..." + tail
-}
-
 func shouldPrintSnippet(ev types.Evidence) bool {
         step := strings.ToLower(strings.TrimSpace(ev.Step))
         title := strings.ToLower(strings.TrimSpace(ev.Title))
@@ -842,6 +909,33 @@ func capitalize(s string) string {
 // We still keep static assets in discovery/recon style checks, but avoid SQLi/XSS noise.
 // Parameterised endpoints are sorted first so active checks consume them before the
 // request budget is exhausted by parameterless paths.
+// resolveCrawlLevel picks the crawler depth/pages profile to use.
+// An explicit --crawlN / --crawl-level always wins. Otherwise the
+// default is 2 for most profiles and 4 (exhaustive same-host crawl)
+// for aggressive (-A), so -A targets get full surface coverage.
+func resolveCrawlLevel(cfg config.RuntimeConfig) int {
+        if cfg.CrawlLevel > 0 {
+                return cfg.CrawlLevel
+        }
+        if strings.EqualFold(cfg.Profile, "aggressive") {
+                return 4
+        }
+        return 2
+}
+
+func describeCrawlLevel(level int) string {
+        switch level {
+        case 1:
+                return "shallow — depth 1, up to 10 pages"
+        case 3:
+                return "deep — depth 4, up to 200 pages"
+        case 4:
+                return "full — exhaustive same-host crawl"
+        default:
+                return "standard — depth 2, up to 40 pages"
+        }
+}
+
 func filterAttackSurfaceEndpoints(endpoints []engine.Endpoint) []engine.Endpoint {
         out := make([]engine.Endpoint, 0, len(endpoints))
         for _, ep := range endpoints {

@@ -8,45 +8,82 @@ import (
 
 // GlobalParameters: Universal inputs for fuzzing
 var GlobalParameters = []string{
-	"id", "q", "query", "search", "user", "username", "email", 
+	"id", "q", "query", "search", "user", "username", "email",
 	"page", "cat", "category", "txtSearch", "token", "file", "url",
 }
 
 // GlobalPaths: Universal hidden paths for discovery
 var GlobalPaths = []string{
-	"admin", "login", "api", "v1", "config", "backup", "search", 
+	"admin", "login", "api", "v1", "config", "backup", "search",
 	"dev", "test", "uploads", ".env", "phpinfo.php", "index.php",
 }
 
+// ScanRequest records everything needed to reproduce the request
+// that triggered a finding. Body / Headers previously existed only
+// partially — we now capture them consistently so PoC rendering can
+// emit a faithful curl or raw HTTP block.
 type ScanRequest struct {
-	URL     string
-	Method  string
-	Headers map[string]string
+	URL     string            `json:"url,omitempty"`
+	Method  string            `json:"method,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body,omitempty"`
+	// Parameter that carried the payload, when applicable. Lets the
+	// PoC renderer highlight the injection point in the output.
+	InjectedParam string `json:"injected_param,omitempty"`
 }
 
 type Evidence struct {
-	// Step indicates where this evidence sits in a PoC chain
-	// (e.g. "base", "trigger", "aha"), when applicable.
-	Step string `json:"step,omitempty"`
-	// Title is a human-readable short name for this evidence item.
-	Title string `json:"title,omitempty"`
-	// URL is the final URL requested for this evidence.
-	URL string `json:"url,omitempty"`
-	// Snippet is a small excerpt supporting the claim (not full body).
-	Snippet string `json:"snippet,omitempty"`
-	// StatusCode is the HTTP status observed.
-	StatusCode int `json:"status_code,omitempty"`
-	// Notes can include matching rule, parameter name, etc.
-	Notes string `json:"notes,omitempty"`
+	Step       string `json:"step,omitempty"`
+	Title      string `json:"title,omitempty"`
+	URL        string `json:"url,omitempty"`
+	Snippet    string `json:"snippet,omitempty"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Notes      string `json:"notes,omitempty"`
 }
 
 type Verification struct {
-	// Status is one of: "unverified", "suspected", "verified".
-	Status string `json:"status,omitempty"`
-	// Confidence is 0..1.
+	Status     string  `json:"status,omitempty"`
 	Confidence float64 `json:"confidence,omitempty"`
-	// Method describes how the verification was done.
-	Method string `json:"method,omitempty"`
+	Method     string  `json:"method,omitempty"`
+}
+
+// Reproduction holds rendered PoC artefacts attached to a finding
+// by the baking step. All fields are optional — callers render only
+// what's populated. A nil/empty Reproduction means the finding is
+// non-reproducible (discovery / info findings, for example).
+type Reproduction struct {
+	// Curl is a shell-ready one-liner. Single line, properly quoted,
+	// safe to copy-paste into bash/zsh. Empty when the finding can't
+	// be reproduced with a single request.
+	Curl string `json:"curl,omitempty"`
+	// RawHTTP is the request formatted as an HTTP/1.1 wire message,
+	// suitable for pasting into Burp Repeater. Includes the full
+	// request line, headers, blank line, and body if present.
+	RawHTTP string `json:"raw_http,omitempty"`
+	// Expected describes what a successful reproduction looks like
+	// in the response ("look for SQL error", "response time > 3s",
+	// "body contains 'root:x:0:0'", etc.). Human-readable.
+	Expected string `json:"expected,omitempty"`
+}
+
+// Reference is a single external link attached to a finding. Populated
+// by the reference enrichment step. Source is one of: "cwe", "owasp",
+// "cve", "portswigger", "vendor", "other".
+type Reference struct {
+	Source string `json:"source,omitempty"`
+	ID     string `json:"id,omitempty"`
+	URL    string `json:"url,omitempty"`
+	Title  string `json:"title,omitempty"`
+}
+
+// Impact is a short free-text explanation of what an attacker gains
+// if this finding is exploited. Populated for findings that have a
+// non-trivial impact narrative; stays empty for self-explanatory
+// discovery findings.
+type Impact struct {
+	Summary string `json:"summary,omitempty"`
+	// CVSS base score, if known (0..10). Zero means "unknown".
+	CVSSBase float64 `json:"cvss_base,omitempty"`
 }
 
 type Finding struct {
@@ -60,6 +97,19 @@ type Finding struct {
 
 	Verification Verification `json:"verification,omitempty"`
 	Evidence     []Evidence   `json:"evidence,omitempty"`
+
+	// Round-5 additions, all optional:
+	//
+	//   Repro       — rendered PoC (curl, raw HTTP, expected indicator)
+	//   Impact      — narrative + CVSS base
+	//   References  — CWE / OWASP / CVE / vendor links
+	//   SeverityOriginal — the check's default severity before per-
+	//                      instance context calibration. Kept so
+	//                      reports can show "downgraded from HIGH".
+	Repro            *Reproduction `json:"reproduction,omitempty"`
+	Impact           *Impact       `json:"impact,omitempty"`
+	References       []Reference   `json:"references,omitempty"`
+	SeverityOriginal string        `json:"severity_original,omitempty"`
 }
 
 type Results struct {
@@ -68,7 +118,6 @@ type Results struct {
 	Findings   []Finding `json:"findings"`
 }
 
-// ToJSON converts the results struct into a pretty-printed JSON byte array
 func (r *Results) ToJSON() ([]byte, error) {
 	return json.MarshalIndent(r, "", "  ")
 }
