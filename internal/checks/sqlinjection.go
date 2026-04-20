@@ -71,13 +71,17 @@ func (s *SQLInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 		return nil, nil, nil
 	}
 
-	params := attackParams(base)
+	params := ExtractParams(base)
+	names := make([]string, 0, len(params))
+	for _, p := range params {
+		names = append(names, p.Name)
+	}
 
 	// Fire DB-level OOB probes. MySQL LOAD_FILE, Postgres COPY PROGRAM,
 	// and MSSQL xp_cmdshell/xp_dirtree can all generate out-of-band
 	// interactions when the injection point reaches a sufficiently
 	// privileged query.
-	s.fireOOB(ctx, client, base, params)
+	s.fireOOB(ctx, client, base, names)
 
 	// ----------------------------------------------------------------
 	// Baseline request for differential analysis.
@@ -94,11 +98,11 @@ func (s *SQLInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 	// ----------------------------------------------------------------
 	// Phase A: GET parameter fuzzing.
 	// ----------------------------------------------------------------
-	for _, param := range params {
+	for _, p := range params {
 		for _, payload := range sqliPayloads {
 			u := *base
 			q := u.Query()
-			q.Set(param, payload)
+			q.Set(p.Name, payload)
 			q.Set("_tachyon", randomHex(6))
 			u.RawQuery = q.Encode()
 
@@ -112,7 +116,7 @@ func (s *SQLInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 			sig := isSQLInjectionVulnerable(rsp)
 			diff := differentialSignal(baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt)
 			if sig || diff.strong {
-				return []types.Finding{s.buildFinding(ctx, client, ep.URL, u.String(), param, payload, "GET", rsp, baseCode, baseLen, baseRTT, rtt, sig, diff)}, nil, nil
+				return []types.Finding{s.buildFinding(ctx, client, ep.URL, u.String(), p, payload, "GET", rsp, baseCode, baseLen, baseRTT, rtt, sig, diff)}, nil, nil
 			}
 		}
 	}
@@ -120,10 +124,10 @@ func (s *SQLInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 	// ----------------------------------------------------------------
 	// Phase B: POST body fuzzing — form-encoded and JSON.
 	// ----------------------------------------------------------------
-	for _, param := range params {
+	for _, p := range params {
 		for _, payload := range sqliPayloads {
 			for _, bodyType := range []string{"form", "json"} {
-				if f := s.tryPostPayload(ctx, client, base.String(), param, payload, bodyType); f != nil {
+				if f := s.tryPostPayload(ctx, client, base.String(), p.Name, payload, bodyType); f != nil {
 					return []types.Finding{*f}, nil, nil
 				}
 			}
@@ -225,11 +229,12 @@ func (s *SQLInjection) tryPostPayload(ctx context.Context, client *httpx.Client,
 // buildFinding constructs a fully verified finding from a GET injection hit.
 func (s *SQLInjection) buildFinding(
 	ctx context.Context, client *httpx.Client,
-	epURL, injURL, param, payload, method string,
+	epURL, injURL string, p Param, payload, method string,
 	rsp *httpx.Response,
 	baseCode, baseLen int, baseRTT, rtt time.Duration,
 	sig bool, diff diffInfo,
 ) types.Finding {
+	param := p.Name
 	status := "suspected"
 	conf := 0.78
 	m := "error-signature"
@@ -252,7 +257,7 @@ func (s *SQLInjection) buildFinding(
 		m = m + "+stable"
 	}
 
-	directional := s.directionalConfirm(ctx, client, *base, param, payload)
+	directional := s.directionalConfirm(ctx, client, *base, p, payload)
 	if directional {
 		conf = maxf(conf, 0.92)
 		m = m + "+directional"
@@ -260,7 +265,7 @@ func (s *SQLInjection) buildFinding(
 
 	timeVerified := false
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 8*time.Second {
-		if s.timeBasedConfirm(ctx, client, *base, param) {
+		if s.timeBasedConfirm(ctx, client, *base, p) {
 			timeVerified = true
 			status = "verified"
 			conf = 0.95
@@ -350,10 +355,10 @@ func (s *SQLInjection) stabilityConfirm(ctx context.Context, client *httpx.Clien
 	return float64(abs(l2-l1))/float64(l1) < 0.10
 }
 
-func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Client, base url.URL, param, payload string) bool {
+func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param, payload string) bool {
 	benignU := base
 	qb := benignU.Query()
-	qb.Set(param, "1")
+	qb.Set(p.Name, BaselineValue(p))
 	qb.Set("_tachyon", randomHex(6))
 	benignU.RawQuery = qb.Encode()
 
@@ -366,7 +371,7 @@ func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Cli
 
 	injU := base
 	qi := injU.Query()
-	qi.Set(param, payload)
+	qi.Set(p.Name, payload)
 	qi.Set("_tachyon", randomHex(6))
 	injU.RawQuery = qi.Encode()
 
@@ -383,7 +388,7 @@ func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Cli
 	return differentialSignal(benignRsp.StatusCode, len(benignRsp.Body), benignRTT, injRsp.StatusCode, len(injRsp.Body), injRTT).strong
 }
 
-func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Client, base url.URL, param string) bool {
+func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param) bool {
 	sleepPayloads := []string{
 		"'||(SELECT pg_sleep(2))||'",
 		"';WAITFOR DELAY '0:0:2'--",
@@ -392,7 +397,7 @@ func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Clien
 
 	bu := base
 	qb := bu.Query()
-	qb.Set(param, "1")
+	qb.Set(p.Name, BaselineValue(p))
 	qb.Set("_tachyon", randomHex(6))
 	bu.RawQuery = qb.Encode()
 	b0 := time.Now()
@@ -401,10 +406,10 @@ func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Clien
 	}
 	baseRTT := time.Since(b0)
 
-	for _, p := range sleepPayloads {
+	for _, payload := range sleepPayloads {
 		u := base
 		q := u.Query()
-		q.Set(param, p)
+		q.Set(p.Name, payload)
 		q.Set("_tachyon", randomHex(6))
 		u.RawQuery = q.Encode()
 		t0 := time.Now()

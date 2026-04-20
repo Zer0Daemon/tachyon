@@ -124,12 +124,14 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 		return nil, nil, nil
 	}
 
-	all := attackParams(base)
-	// Prioritise URL-fetcher-looking params.
-	params := make([]string, 0, len(all))
-	var trailing []string
+	all := ExtractParams(base)
+	// Prioritise URL-fetcher-looking params. Fetcher-shaped names are
+	// the only ones that plausibly reach a server-side URL loader, so
+	// we try them first and let the rest fill remaining budget.
+	params := make([]Param, 0, len(all))
+	var trailing []Param
 	for _, p := range all {
-		if paramSuggestsFetcher(p) {
+		if paramSuggestsFetcher(p.Name) {
 			params = append(params, p)
 		} else {
 			trailing = append(trailing, p)
@@ -137,14 +139,19 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 	}
 	params = append(params, trailing...)
 
+	names := make([]string, 0, len(params))
+	for _, p := range params {
+		names = append(names, p.Name)
+	}
+
 	// Fire OOB probes first. A server-side fetcher that refuses to resolve
 	// 169.254.169.254 (e.g. because the metadata IP is firewalled) still
 	// resolves arbitrary public domains — that alone is SSRF and the OOB
 	// callback proves it.
-	s.fireOOB(ctx, client, base, params)
+	s.fireOOB(ctx, client, base, names)
 
 	var findings []types.Finding
-	for _, param := range params {
+	for _, p := range params {
 		for _, probe := range metadataProbes {
 			if ctx.Err() != nil {
 				return findings, nil, nil
@@ -152,7 +159,7 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 
 			u := *base
 			q := u.Query()
-			q.Set(param, probe.url)
+			q.Set(p.Name, probe.url)
 			q.Set("_tachyon", randomHex(6))
 			u.RawQuery = q.Encode()
 
@@ -176,9 +183,9 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 			findings = append(findings, types.Finding{
 				VulnerabilityID: "SS-001",
 				Severity:        "CRITICAL",
-				Description:     fmt.Sprintf("SSRF to %s metadata service at %s (param=%s)", probe.provider, ep.URL, param),
+				Description:     fmt.Sprintf("SSRF to %s metadata service at %s (param=%s)", probe.provider, ep.URL, p.Name),
 				Remediation:     "Validate URLs supplied to server-side fetchers against an allow-list of approved hosts. Block the cloud metadata IP ranges (169.254.169.254, 100.100.100.200, fd00:ec2::254) at the app layer. On AWS, migrate to IMDSv2 which requires a session token and is resistant to SSRF. Run fetchers in a network namespace that has no route to the metadata service.",
-				Request:         types.ScanRequest{URL: u.String(), Method: http.MethodGet, InjectedParam: param},
+				Request:         types.ScanRequest{URL: u.String(), Method: http.MethodGet, InjectedParam: p.Name},
 				HTTPResponse:    rsp.Body,
 				Verification: types.Verification{
 					Status:     "verified",
@@ -191,7 +198,7 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 					URL:        u.String(),
 					StatusCode: rsp.StatusCode,
 					Snippet:    snippetPrefix(body, 200),
-					Notes:      fmt.Sprintf("provider=%s param=%s matched_fingerprint=%q", probe.provider, param, hit),
+					Notes:      fmt.Sprintf("provider=%s param=%s matched_fingerprint=%q", probe.provider, p.Name, hit),
 				}},
 			})
 			return findings, nil, nil // stop on first hit for this endpoint
