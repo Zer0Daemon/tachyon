@@ -188,6 +188,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         hostChecks = filterChecksByPluginSelection(hostChecks, cfg.Plugins)
         crawler := checks.NewCrawlSeedsWithLevel(crawlLevel)
         crawler.EmailHarvest = cfg.EmailHarvest
+        crawler.Verbose = cfg.Verbose
         crawlChecks := filterChecksByPluginSelection(
                 []engine.Check{crawler},
                 cfg.Plugins,

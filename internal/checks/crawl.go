@@ -3,6 +3,7 @@ package checks
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -25,6 +26,9 @@ type CrawlSeeds struct {
 	// over already-fetched HTML/JS bundles. Off by default so existing
 	// callers get the original crawler behavior.
 	EmailHarvest bool
+	// Verbose emits per-page visit, extract, and enqueue events via
+	// log.Printf. Off by default to keep the scanner output quiet.
+	Verbose bool
 }
 
 func NewCrawlSeeds() *CrawlSeeds {
@@ -106,6 +110,9 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 		}
 		seenEndpoints[s] = struct{}{}
 		discovered = append(discovered, engine.Endpoint{URL: s})
+		if c.Verbose {
+			log.Printf("Crawl:   extract %s", s)
+		}
 	}
 
 	emails := map[string]string{} // email -> first URL it was seen on
@@ -150,6 +157,9 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 		}
 		enqueued[raw] = struct{}{}
 		queue = append(queue, queueItem{u: raw, depth: depth})
+		if c.Verbose {
+			log.Printf("Crawl:   enqueue %s (depth=%d)", raw, depth)
+		}
 	}
 	for _, s := range seeds {
 		u, err := url.Parse(s.URL)
@@ -190,6 +200,9 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 		body := string(rsp.Body)
 		ct := strings.ToLower(rsp.Header.Get("Content-Type"))
 		isHTML := strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
+		if c.Verbose {
+			log.Printf("Crawl: visit %s (depth=%d status=%d html=%v)", item.u, item.depth, rsp.StatusCode, isHTML)
+		}
 		if !isHTML {
 			continue
 		}
@@ -428,7 +441,26 @@ func sameHost(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	return strings.EqualFold(a.Host, b.Host) && strings.EqualFold(a.Scheme, b.Scheme)
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	return strings.EqualFold(hostNoDefaultPort(a), hostNoDefaultPort(b))
+}
+
+// hostNoDefaultPort returns u.Host with the scheme's default port
+// stripped, so "host" and "host:80" (http) or "host:443" (https) compare
+// equal. Without this, a base URL the config layer pinned to :80 would
+// treat every extracted href (which inherits no explicit port from the
+// resolver) as off-host and drop it.
+func hostNoDefaultPort(u *url.URL) string {
+	h := u.Host
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		h = strings.TrimSuffix(h, ":80")
+	case "https":
+		h = strings.TrimSuffix(h, ":443")
+	}
+	return h
 }
 
 // normalizeURL produces a stable string form for deduplication. It strips
