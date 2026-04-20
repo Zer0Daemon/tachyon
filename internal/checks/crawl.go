@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 
+	"golang.org/x/net/html"
+
 	"github.com/Zer0Daemon/tachyon/internal/engine"
 	"github.com/Zer0Daemon/tachyon/internal/httpx"
 	"github.com/Zer0Daemon/tachyon/types"
@@ -64,11 +66,11 @@ func (c *CrawlSeeds) ID() string          { return "C-001" }
 func (c *CrawlSeeds) Name() string        { return "Crawl Seeds" }
 func (c *CrawlSeeds) Description() string { return "Extracts endpoints from HTML and probes common API seeds" }
 
-var hrefLike = regexp.MustCompile(`(?i)(href|src)\s*=\s*["']([^"']+)["']`)
-var formLike = regexp.MustCompile(`(?is)<form[^>]*>.*?</form>`)
-var actionLike = regexp.MustCompile(`(?i)action\s*=\s*["']([^"']+)["']`)
-var methodLike = regexp.MustCompile(`(?i)method\s*=\s*["']([^"']+)["']`)
-var inputNameLike = regexp.MustCompile(`(?i)<(?:input|textarea|select)[^>]*name\s*=\s*["']([^"']+)["']`)
+// endpointLike scans JS/HTML for common API entrypoint shapes that
+// aren't expressible as HTML link attributes (e.g. `/rest/products` in
+// an inline fetch() call). HTML tag extraction goes through the DOM
+// tokenizer in parseHTMLLinks — regex is kept only for these
+// string-literal endpoints embedded in script bodies.
 var endpointLike = regexp.MustCompile(`(?i)(/rest/[^"'\\s<>]+|/api/[^"'\\s<>]+|/graphql\\b|/swagger\\.json\\b|/openapi\\.json\\b)`)
 
 // emailLike is deliberately permissive — we post-filter matches through
@@ -218,12 +220,13 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			pageBase = base
 		}
 
-		// href/src extraction
-		for _, m := range hrefLike.FindAllStringSubmatch(body, -1) {
-			if len(m) < 3 {
-				continue
-			}
-			raw := strings.TrimSpace(m[2])
+		// HTML extraction via a DOM tokenizer. The previous regex
+		// implementation missed unquoted attributes and left HTML
+		// entities (&amp;) in URLs; real-world pages exercised both.
+		links, forms := parseHTMLLinks(body)
+
+		for _, l := range links {
+			raw := strings.TrimSpace(l.raw)
 			if raw == "" || strings.HasPrefix(raw, "javascript:") {
 				continue
 			}
@@ -241,22 +244,19 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			}
 			resolved.Fragment = ""
 			addEndpoint(resolved)
-			isHref := strings.EqualFold(m[1], "href")
-			isSrc := strings.EqualFold(m[1], "src")
-			if isSrc && looksLikeJS(resolved.Path) {
+			if l.kind == "src" && looksLikeJS(resolved.Path) {
 				scripts = append(scripts, normalizeURL(resolved))
 			}
 			// Only follow href-style links for crawl expansion, and
 			// only when they stay on the same host. src attributes
 			// point at assets/scripts, not navigation targets.
-			if isHref && item.depth < maxDepth && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
+			if l.kind == "href" && item.depth < maxDepth && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
 				enqueue(normalizeURL(resolved), item.depth+1)
 			}
 		}
 
-		// Form/action extraction with parameter harvesting.
-		for _, fm := range formLike.FindAllString(body, -1) {
-			actionURL, method := parseFormMeta(fm)
+		for _, f := range forms {
+			actionURL := f.action
 			if actionURL == "" {
 				actionURL = item.u
 			}
@@ -269,10 +269,9 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 				continue
 			}
 			resolved.Fragment = ""
-			params := parseFormInputNames(fm)
-			if len(params) > 0 {
+			if len(f.inputs) > 0 {
 				q := resolved.Query()
-				for _, p := range params {
+				for _, p := range f.inputs {
 					if q.Get(p) == "" {
 						q.Set(p, "tachyon-seed")
 					}
@@ -280,7 +279,7 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 				resolved.RawQuery = q.Encode()
 			}
 			addEndpoint(resolved)
-			if item.depth < maxDepth && strings.EqualFold(method, "get") && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
+			if item.depth < maxDepth && strings.EqualFold(f.method, "get") && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
 				enqueue(normalizeURL(resolved), item.depth+1)
 			}
 		}
@@ -498,34 +497,106 @@ func looksLikeNavigablePath(path string) bool {
 	return true
 }
 
-func parseFormMeta(formHTML string) (action string, method string) {
-	method = "get"
-	if m := actionLike.FindStringSubmatch(formHTML); len(m) > 1 {
-		action = strings.TrimSpace(m[1])
-	}
-	if m := methodLike.FindStringSubmatch(formHTML); len(m) > 1 {
-		method = strings.ToLower(strings.TrimSpace(m[1]))
-	}
-	return action, method
+// extractedLink is an href/src attribute captured from any element.
+// kind is the attribute name ("href" or "src"); raw is the decoded
+// attribute value (the tokenizer handles HTML entity decoding, so
+// &amp; arrives as & — unlike the previous regex path).
+type extractedLink struct {
+	kind string
+	raw  string
 }
 
-func parseFormInputNames(formHTML string) []string {
-	seen := map[string]struct{}{}
-	var out []string
-	for _, m := range inputNameLike.FindAllStringSubmatch(formHTML, -1) {
-		if len(m) < 2 {
+// extractedForm bundles one <form> with the input names that appear
+// inside it. method defaults to "get" if the attribute is absent, per
+// HTML spec.
+type extractedForm struct {
+	action string
+	method string
+	inputs []string
+}
+
+// parseHTMLLinks tokenizes the HTML body and returns every href/src
+// attribute it sees plus one entry per <form> with the form's action,
+// method, and the set of <input>/<textarea>/<select> names nested
+// inside it. Using the tokenizer instead of a regex fixes two real
+// bugs: unquoted attribute values (valid HTML5, missed by regex) and
+// HTML entities like &amp; inside attribute values (regex returned the
+// literal, which the server then misinterprets).
+func parseHTMLLinks(body string) (links []extractedLink, forms []extractedForm) {
+	z := html.NewTokenizer(strings.NewReader(body))
+	// Track the currently open form by index so nested inputs attach
+	// to the right entry. Index instead of pointer because appending
+	// to `forms` may reallocate the underlying array.
+	curForm := -1
+	seenInput := map[string]bool{}
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			return
+		}
+		if tt == html.TextToken || tt == html.CommentToken || tt == html.DoctypeToken {
 			continue
 		}
-		n := strings.TrimSpace(m[1])
-		if n == "" {
+		nameBytes, hasAttr := z.TagName()
+		tag := string(nameBytes)
+
+		if tt == html.EndTagToken {
+			if tag == "form" {
+				curForm = -1
+				seenInput = map[string]bool{}
+			}
 			continue
 		}
-		if _, ok := seen[n]; ok {
-			continue
+
+		// Collect attrs once — the tokenizer advances the attr cursor
+		// on each call and we need to inspect several keys per tag.
+		type kv struct{ k, v string }
+		var attrs []kv
+		for hasAttr {
+			k, v, more := z.TagAttr()
+			attrs = append(attrs, kv{string(k), string(v)})
+			hasAttr = more
 		}
-		seen[n] = struct{}{}
-		out = append(out, n)
+
+		switch tag {
+		case "form":
+			f := extractedForm{method: "get"}
+			for _, a := range attrs {
+				switch a.k {
+				case "action":
+					f.action = strings.TrimSpace(a.v)
+				case "method":
+					f.method = strings.ToLower(strings.TrimSpace(a.v))
+				}
+			}
+			forms = append(forms, f)
+			if tt == html.StartTagToken {
+				curForm = len(forms) - 1
+				seenInput = map[string]bool{}
+			}
+		case "input", "textarea", "select":
+			for _, a := range attrs {
+				if a.k != "name" {
+					continue
+				}
+				n := strings.TrimSpace(a.v)
+				if n == "" || seenInput[n] {
+					continue
+				}
+				seenInput[n] = true
+				if curForm >= 0 {
+					forms[curForm].inputs = append(forms[curForm].inputs, n)
+				}
+			}
+		}
+
+		// href/src is tag-agnostic — collect from every element the
+		// same way the old regex did.
+		for _, a := range attrs {
+			if (a.k == "href" || a.k == "src") && a.v != "" {
+				links = append(links, extractedLink{kind: a.k, raw: a.v})
+			}
+		}
 	}
-	return out
 }
 
