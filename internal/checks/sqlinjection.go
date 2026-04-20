@@ -263,6 +263,18 @@ func (s *SQLInjection) buildFinding(
 		m = m + "+directional"
 	}
 
+	// Boolean-based confirmation: compare AND-1=1 (true) vs AND-1=2
+	// (false) against a benign baseline. This is the strongest
+	// independent signal because it's orthogonal to error strings and
+	// timing — an app that silently concatenates input will show a
+	// row-count-driven response delta even when it swallows every
+	// error and sleeps nothing.
+	boolean := s.booleanConfirm(ctx, client, *base, p)
+	if boolean {
+		conf = maxf(conf, 0.93)
+		m = m + "+boolean"
+	}
+
 	timeVerified := false
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 8*time.Second {
 		if s.timeBasedConfirm(ctx, client, *base, p) {
@@ -273,10 +285,32 @@ func (s *SQLInjection) buildFinding(
 		}
 	}
 
-	if status != "verified" && stable && directional && (sig || diff.strong) {
-		status = "verified"
-		conf = maxf(conf, 0.94)
-		m = m + "+verified"
+	// Promote to "verified" when at least two independent signals
+	// agree. The original gate required stable+directional+sig/diff;
+	// boolean counts as an equal-rank replacement for either stable
+	// or directional, since it's statistically independent of both.
+	if status != "verified" {
+		signals := 0
+		if sig {
+			signals++
+		}
+		if diff.strong {
+			signals++
+		}
+		if stable {
+			signals++
+		}
+		if directional {
+			signals++
+		}
+		if boolean {
+			signals++
+		}
+		if signals >= 3 && (sig || diff.strong || boolean) {
+			status = "verified"
+			conf = maxf(conf, 0.94)
+			m = m + "+verified"
+		}
 	}
 
 	u, _ := url.Parse(injURL)
@@ -298,8 +332,8 @@ func (s *SQLInjection) buildFinding(
 			StatusCode: rsp.StatusCode,
 			Snippet:    firstMatchSnippet(strings.ToLower(string(rsp.Body)), 200),
 			Notes: fmt.Sprintf(
-				"param=%s base_code=%d base_len=%d base_rtt=%s inj_code=%d inj_len=%d inj_rtt=%s stable=%t directional=%t time_based=%t",
-				param, baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt, stable, directional, timeVerified,
+				"param=%s base_code=%d base_len=%d base_rtt=%s inj_code=%d inj_len=%d inj_rtt=%s stable=%t directional=%t boolean=%t time_based=%t",
+				param, baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt, stable, directional, boolean, timeVerified,
 			),
 		}},
 	}
@@ -388,6 +422,98 @@ func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Cli
 	return differentialSignal(benignRsp.StatusCode, len(benignRsp.Body), benignRTT, injRsp.StatusCode, len(injRsp.Body), injRTT).strong
 }
 
+// booleanConfirm detects boolean-based SQL injection by triangulating
+// three requests: a benign value, the benign value plus `AND 1=1`
+// (true), and the benign value plus `AND 1=2` (false). In a vulnerable
+// app the true-response matches the benign one (the AND short-circuits
+// to TRUE, the original WHERE clause is unchanged) while the false-
+// response drifts significantly (the whole WHERE becomes false and
+// the row count goes to zero).
+//
+// Requiring both similarity(benign,true) AND difference(benign,false)
+// cuts the usual boolean-diff false-positive path where a page simply
+// has variable content across identical requests. Quote/paren contexts
+// are tried in turn so at least one closing form matches the server's
+// query template.
+func (s *SQLInjection) booleanConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+
+	baseVal := BaselineValue(p)
+	benignRsp := s.fetchWithParam(ctx, client, base, p.Name, baseVal)
+	if benignRsp == nil {
+		return false
+	}
+
+	pairs := []struct{ tr, fa string }{
+		{baseVal + " AND 1=1", baseVal + " AND 1=2"},
+		{baseVal + "' AND '1'='1", baseVal + "' AND '1'='2"},
+		{baseVal + "') AND ('1'='1", baseVal + "') AND ('1'='2"},
+		{baseVal + "\" AND \"1\"=\"1", baseVal + "\" AND \"1\"=\"2"},
+	}
+
+	for _, pair := range pairs {
+		if ctx.Err() != nil {
+			return false
+		}
+		tRsp := s.fetchWithParam(ctx, client, base, p.Name, pair.tr)
+		if tRsp == nil {
+			continue
+		}
+		fRsp := s.fetchWithParam(ctx, client, base, p.Name, pair.fa)
+		if fRsp == nil {
+			continue
+		}
+		// Status-code flip between true and false is a strong signal on
+		// its own, but require the benign baseline to agree with the
+		// true side so we don't fire on an app that just dislikes one
+		// of our quoting styles.
+		if tRsp.StatusCode == benignRsp.StatusCode && fRsp.StatusCode != benignRsp.StatusCode {
+			return true
+		}
+		if tRsp.StatusCode != fRsp.StatusCode {
+			continue
+		}
+		if bodiesSimilar(benignRsp.Body, tRsp.Body) && !bodiesSimilar(benignRsp.Body, fRsp.Body) {
+			return true
+		}
+	}
+	return false
+}
+
+// fetchWithParam issues a GET with a single parameter overridden and a
+// cache-busting token attached. Used by booleanConfirm to keep the
+// three-way triangulation readable.
+func (s *SQLInjection) fetchWithParam(ctx context.Context, client *httpx.Client, base url.URL, name, value string) *httpx.Response {
+	u := base
+	q := u.Query()
+	q.Set(name, value)
+	q.Set("_tachyon", randomHex(6))
+	u.RawQuery = q.Encode()
+	rsp, err := client.Get(ctx, u.String())
+	if err != nil {
+		return nil
+	}
+	return rsp
+}
+
+// bodiesSimilar returns true when two response bodies are close enough
+// in length to be treated as the same logical page. 10% tolerance
+// absorbs timestamps, CSRF tokens, and other per-request noise without
+// collapsing boolean-diff signal from a missing result row.
+func bodiesSimilar(a, b []byte) bool {
+	la, lb := len(a), len(b)
+	if la == 0 || lb == 0 {
+		return la == lb
+	}
+	maxLen := la
+	if lb > maxLen {
+		maxLen = lb
+	}
+	return float64(abs(la-lb))/float64(maxLen) < 0.10
+}
+
 func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param) bool {
 	sleepPayloads := []string{
 		"'||(SELECT pg_sleep(2))||'",
@@ -434,38 +560,94 @@ func isSQLInjectionVulnerable(rsp *httpx.Response) bool {
 	bodyStr := strings.ToLower(string(rsp.Body))
 
 	errorSignatures := []string{
+		// --- Generic SQL grammar errors ---
 		"sql syntax",
 		"syntax error",
+		"invalid query",
+		"unterminated string",
+		"unclosed quotation mark",
+		"quoted string not properly terminated",
+		"sqlstate[",
+		"sqlstate=",
+		"sql error:",
+
+		// --- MySQL / MariaDB ---
 		"mysql_fetch",
 		"you have an error in your sql syntax",
 		"warning: mysql",
-		"unclosed quotation mark",
-		"quoted string not properly terminated",
-		"ora-01756",
-		"ora-00933",
-		"ora-00907",
-		"odbc sql server driver",
-		"microsoft ole db provider for sql server",
-		"[microsoft][odbc sql server driver]",
-		"postgresql query",
-		"pg_query()",
-		"psql:",
-		"dynamic sql error",
-		"sqlite_error",
-		"sqlite3::sqlexception",
-		"sequelizedatabaseerror",
-		"sequelize database error",
-		"er_parse_error",
-		"queryfailederror",
-		"pdo::exec",
-		"pdo::prepare",
-		"invalid query",
 		"mysql server version for the right syntax",
 		"supplied argument is not a valid mysql",
+		"mysql_num_rows",
 		"column count doesn't match",
 		"operand should contain",
 		"unknown column",
 		"table doesn't exist",
+		"er_parse_error",
+		"er_bad_field_error",
+		"mariadb server version for the right",
+
+		// --- PostgreSQL ---
+		"postgresql query",
+		"pg_query()",
+		"pg_exec()",
+		"psql:",
+		"invalid input syntax for",
+		"unterminated quoted string at or near",
+		"pg::syntaxerror",
+		"pg::undefinedtable",
+
+		// --- Oracle ---
+		"ora-01756",
+		"ora-00933",
+		"ora-00907",
+		"ora-00936",
+		"ora-00942",
+		"ora-01722",
+		"ora-01789",
+		"ora-29913",
+		"oracle error",
+		"oracle driver",
+
+		// --- MSSQL ---
+		"odbc sql server driver",
+		"microsoft ole db provider for sql server",
+		"[microsoft][odbc sql server driver]",
+		"microsoft sql native client",
+		"unclosed quotation mark after the character string",
+		"incorrect syntax near",
+		"conversion failed when converting",
+
+		// --- SQLite ---
+		"sqlite_error",
+		"sqlite3::sqlexception",
+		"sqlite3.operationalerror",
+		"sqliteexception",
+		"unrecognized token:",
+
+		// --- DB2 ---
+		"db2 sql error:",
+		"sqlcode=-",
+		"sqlstate=42",
+
+		// --- Informix / Firebird / Sybase ---
+		"dynamic sql error",
+		"sqlcode: -",
+		"sybase message",
+		"unexpected end of command",
+
+		// --- ORM / framework wrappers (often leak the underlying error) ---
+		"sequelizedatabaseerror",
+		"sequelize database error",
+		"queryfailederror",
+		"pdo::exec",
+		"pdo::prepare",
+		"pdoexception",
+		"activerecord::statementinvalid",
+		"sqlalchemy.exc.",
+		"django.db.utils.",
+		"java.sql.sqlexception",
+		"org.hibernate.exception.",
+		"system.data.sqlclient.sqlexception",
 	}
 
 	if rsp.StatusCode >= 500 {

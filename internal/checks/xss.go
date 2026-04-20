@@ -173,8 +173,15 @@ func (x *XSS) evaluateReflection(
         isHTML := strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
         isJSON := strings.Contains(ct, "application/json") || strings.Contains(ct, "+json")
 
-        if isHTML && strings.Contains(bodyStr, marker) && looksUnescaped(bodyStr, marker) {
+        if isHTML && strings.Contains(bodyStr, marker) && looksUnescaped(bodyStr, marker, payload) {
                 ctxKind := classifyHTMLContext(bodyStr, marker)
+                // Marker reflected inside an HTML comment is inert in
+                // every major browser — skip it for the high-severity
+                // XSS path. The JSON/info branch below still records
+                // the reflection if the response type matches.
+                if ctxKind == "comment" {
+                        return nil
+                }
                 verified := false
                 conf := 0.82
                 m := "html-reflection+context"
@@ -186,7 +193,7 @@ func (x *XSS) evaluateReflection(
                         body2 := string(rsp2.Body)
                         ct2 := strings.ToLower(rsp2.Header.Get("Content-Type"))
                         if (strings.Contains(ct2, "text/html") || strings.Contains(ct2, "application/xhtml")) &&
-                                strings.Contains(body2, marker2) &&
+                                looksUnescaped(body2, marker2, altPayload) &&
                                 classifyHTMLContext(body2, marker2) == ctxKind {
                                 verified = true
                                 conf = 0.93
@@ -325,8 +332,11 @@ func (x *XSS) tryPostPayload(ctx context.Context, client *httpx.Client, targetUR
         respCT := strings.ToLower(rsp.Header.Get("Content-Type"))
         isHTML := strings.Contains(respCT, "text/html") || strings.Contains(respCT, "application/xhtml")
 
-        if isHTML && strings.Contains(bodyStr, marker) && looksUnescaped(bodyStr, marker) {
+        if isHTML && strings.Contains(bodyStr, marker) && looksUnescaped(bodyStr, marker, payload) {
                 ctxKind := classifyHTMLContext(bodyStr, marker)
+                if ctxKind == "comment" {
+                        return nil
+                }
                 return &types.Finding{
                         VulnerabilityID: "X-001",
                         Severity:        "HIGH",
@@ -390,10 +400,27 @@ func randomHex(nbytes int) string {
         return hex.EncodeToString(b)
 }
 
-func looksUnescaped(body, marker string) bool {
-        _ = body
-        _ = marker
-        return true
+// looksUnescaped decides whether a reflected marker appears with its
+// surrounding payload bytes intact — the prerequisite for the
+// reflection to be exploitable as XSS. Implementation:
+//
+//  1. The exact payload must appear verbatim in the body. The marker
+//     is a per-request 8-byte random, so the only way the full
+//     payload string can land in the response is our injection path.
+//     Any server-side encoding (HTML entity escaping, backslash
+//     escaping inside JS strings, URL-encoding in attribute values)
+//     breaks the exact match and we correctly classify the reflection
+//     as escaped.
+//
+// The previous implementation always returned true, which meant every
+// marker reflection on an HTML page was flagged as high-severity XSS —
+// including cases where the server had dutifully escaped every
+// dangerous byte. That was the dominant FP source for X-001.
+func looksUnescaped(body, marker, payload string) bool {
+        if !strings.Contains(body, marker) {
+                return false
+        }
+        return strings.Contains(body, payload)
 }
 
 func ternary[T any](cond bool, a, b T) T {
@@ -403,25 +430,88 @@ func ternary[T any](cond bool, a, b T) T {
         return b
 }
 
+// classifyHTMLContext returns a coarse-grained label for where in the
+// rendered HTML the marker landed. The label drives two downstream
+// decisions: severity calibration (script/attribute contexts are more
+// dangerous than plain text) and the FP gate in evaluateReflection
+// (comment context is never exploitable so we drop the finding).
+//
+// Lookback is widened to 2KB because attribute values — particularly
+// URL-like ones and JSON blobs inlined into data-* attributes — can
+// legitimately push the opening quote well past the old 250-byte
+// horizon, which caused quoted attribute contexts to be misreported
+// as plain text.
 func classifyHTMLContext(body, marker string) string {
         i := strings.Index(body, marker)
         if i < 0 {
                 return "unknown"
         }
-        start := i - 250
+        start := i - 2048
         if start < 0 {
                 start = 0
         }
         window := body[start:i]
         lower := strings.ToLower(window)
 
+        // Comment context first — an unterminated <!-- anywhere before
+        // the marker shadows every other classification, since the
+        // browser parses everything until the next --> as comment
+        // text. Reflection here is inert.
+        if strings.LastIndex(lower, "<!--") > strings.LastIndex(lower, "-->") {
+                return "comment"
+        }
+
+        // Script context: marker lives inside an open <script> block.
         if strings.LastIndex(lower, "<script") > strings.LastIndex(lower, "</script") {
                 return "script"
         }
-        lt := strings.LastIndex(window, "<")
-        gt := strings.LastIndex(window, ">")
-        if lt > gt {
-                return "attribute"
+
+        // Attribute context: marker is inside a tag that hasn't closed.
+        lastLT := strings.LastIndex(window, "<")
+        lastGT := strings.LastIndex(window, ">")
+        if lastLT > lastGT {
+                tag := window[lastLT:]
+                lowerTag := strings.ToLower(tag)
+                if urlAttrReflection(lowerTag) {
+                        return "url-attribute"
+                }
+                // Whichever quote character appears most recently
+                // before the marker is the one the value is enclosed
+                // in (or neither — unquoted attribute value).
+                lastDQ := strings.LastIndex(tag, "\"")
+                lastSQ := strings.LastIndex(tag, "'")
+                switch {
+                case lastDQ > lastSQ:
+                        return "attribute-double-quote"
+                case lastSQ > lastDQ:
+                        return "attribute-single-quote"
+                default:
+                        return "attribute-unquoted"
+                }
         }
         return "text"
+}
+
+// urlAttrReflection returns true when the marker is being rendered as
+// the value of a URL-carrying attribute (href/src/action/formaction/
+// xlink:href/ping/data). These contexts allow a `javascript:` scheme
+// payload to execute in browsers that don't apply CSP to them, so
+// they warrant their own label.
+func urlAttrReflection(lowerTag string) bool {
+        for _, attr := range []string{"href", "src", "action", "formaction", "xlink:href", "ping"} {
+                needle := attr + "="
+                idx := strings.LastIndex(lowerTag, needle)
+                if idx < 0 {
+                        continue
+                }
+                rest := lowerTag[idx+len(needle):]
+                // The attribute value ends at the first unescaped space
+                // or `>` — if either appears before the marker position,
+                // this attribute isn't the one holding the marker.
+                if strings.ContainsAny(rest, " \t\n\r>") {
+                        continue
+                }
+                return true
+        }
+        return false
 }

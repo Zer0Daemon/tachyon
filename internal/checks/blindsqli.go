@@ -118,19 +118,26 @@ func (b *BlindSQLi) Run(ctx context.Context, client *httpx.Client, ep engine.End
 		return nil, nil, nil
 	}
 
-	// Establish baseline. 5 samples is a reasonable compromise between
-	// accuracy and request budget.
-	baseline := b.measureBaseline(ctx, client, base, 5)
-	if baseline <= 0 {
+	// Establish baseline. 7 samples gives us a stable median AND a
+	// usable MAD estimate (3 samples is the absolute floor for MAD to
+	// mean anything; 7 keeps the request budget sane while leaving
+	// headroom for 2–3 transient failures).
+	baseline := b.measureBaseline(ctx, client, base, 7)
+	if baseline.count < 3 {
 		return nil, nil, nil // could not establish — abort quietly
 	}
 
-	// Threshold: we expect injRTT >= baseline + sleep - tolerance.
-	// 1.5s tolerance is generous enough to absorb most jitter without
-	// giving false positives on a healthy local target.
+	// Threshold: injMedian >= baseline + sleep - tolerance. Tolerance
+	// is the larger of a floor (1.5s, absorbs fixed overhead like TLS
+	// handshake jitter) and 4×MAD (scales with the target's actual
+	// noise profile — a slow or flaky target gets a proportionally
+	// wider band so we don't flag natural latency spikes).
 	sleepDur := time.Duration(b.SleepSeconds) * time.Second
 	tolerance := 1500 * time.Millisecond
-	threshold := baseline + sleepDur - tolerance
+	if adaptive := 4 * baseline.mad; adaptive > tolerance {
+		tolerance = adaptive
+	}
+	threshold := baseline.median + sleepDur - tolerance
 
 	for _, p := range params {
 		for _, payload := range b.sleepPayloads() {
@@ -146,9 +153,20 @@ func (b *BlindSQLi) Run(ctx context.Context, client *httpx.Client, ep engine.End
 	return nil, nil, nil
 }
 
-// measureBaseline returns the median RTT of n benign probes to the
-// endpoint. Returns 0 if too many requests failed.
-func (b *BlindSQLi) measureBaseline(ctx context.Context, client *httpx.Client, base *url.URL, n int) time.Duration {
+// baselineStats captures the noise profile of a set of benign probes
+// so the threshold can scale with the target's actual jitter instead
+// of a fixed assumption. median is the central RTT; mad is the median
+// absolute deviation (robust spread estimator — less fooled by one
+// slow sample than stddev); count is the number of successful probes.
+type baselineStats struct {
+	median time.Duration
+	mad    time.Duration
+	count  int
+}
+
+// measureBaseline returns the median + MAD of n benign probes to the
+// endpoint. Returns a zero-count struct if too many requests failed.
+func (b *BlindSQLi) measureBaseline(ctx context.Context, client *httpx.Client, base *url.URL, n int) baselineStats {
 	samples := make([]time.Duration, 0, n)
 	for i := 0; i < n; i++ {
 		u := *base
@@ -163,9 +181,22 @@ func (b *BlindSQLi) measureBaseline(ctx context.Context, client *httpx.Client, b
 		samples = append(samples, time.Since(start))
 	}
 	if len(samples) < 3 {
-		return 0
+		return baselineStats{}
 	}
-	return median(samples)
+	med := median(samples)
+	devs := make([]time.Duration, len(samples))
+	for i, s := range samples {
+		d := s - med
+		if d < 0 {
+			d = -d
+		}
+		devs[i] = d
+	}
+	return baselineStats{
+		median: med,
+		mad:    median(devs),
+		count:  len(samples),
+	}
 }
 
 // tryTimingPayload runs a single payload against a single parameter.
@@ -176,23 +207,55 @@ func (b *BlindSQLi) tryTimingPayload(
 	client *httpx.Client,
 	base *url.URL,
 	p Param, payload string,
-	baseline, threshold time.Duration,
+	baseline baselineStats, threshold time.Duration,
 ) *types.Finding {
-	// Trial 1 — quick filter.
+	// Trial 1 — quick filter. If the first shot doesn't exceed the
+	// threshold we bail; making every payload pay for 3 trials would
+	// blow the scan budget on healthy targets.
 	rtt1, rsp1, ok := b.timeOneRequest(ctx, client, base, p, payload)
 	if !ok || rtt1 < threshold {
 		return nil
 	}
 
-	// Trials 2 and 3 — confirmation.
+	// Trials 2 and 3 — confirmation. Collect into a growing slice so
+	// the adaptive extension below can fold more samples into the
+	// same median without re-running the earlier ones.
 	rtt2, _, ok2 := b.timeOneRequest(ctx, client, base, p, payload)
 	rtt3, _, ok3 := b.timeOneRequest(ctx, client, base, p, payload)
 	if !ok2 || !ok3 {
 		return nil
 	}
-	med := median([]time.Duration{rtt1, rtt2, rtt3})
+	rtts := []time.Duration{rtt1, rtt2, rtt3}
+	med := median(rtts)
 	if med < threshold {
 		return nil
+	}
+
+	// Adaptive re-probe: if the median is only barely above threshold
+	// (within one noise-band), the decision is statistically weak —
+	// a single unlucky slow request anywhere in those three trials
+	// can push a non-vulnerable response over the line. Collect two
+	// more samples; a real SQLi sleep stays above threshold, jitter
+	// averages back down.
+	noiseBand := 2 * baseline.mad
+	if noiseBand < 750*time.Millisecond {
+		noiseBand = 750 * time.Millisecond
+	}
+	if med < threshold+noiseBand {
+		for i := 0; i < 2; i++ {
+			if ctx.Err() != nil {
+				return nil
+			}
+			rtt, _, ok := b.timeOneRequest(ctx, client, base, p, payload)
+			if !ok {
+				continue
+			}
+			rtts = append(rtts, rtt)
+		}
+		med = median(rtts)
+		if med < threshold {
+			return nil
+		}
 	}
 
 	// Control: send a matching zero-sleep payload; if THAT is also slow,
@@ -202,7 +265,7 @@ func (b *BlindSQLi) tryTimingPayload(
 			continue
 		}
 		ctrlRTT, _, ok := b.timeOneRequest(ctx, client, base, p, ctrl)
-		if ok && ctrlRTT > baseline+1500*time.Millisecond {
+		if ok && ctrlRTT > baseline.median+1500*time.Millisecond+2*baseline.mad {
 			// Control was also slow — not a clean time-based SQLi signal.
 			return nil
 		}
@@ -229,14 +292,14 @@ func (b *BlindSQLi) tryTimingPayload(
 		Verification: types.Verification{
 			Status:     "verified",
 			Confidence: 0.93,
-			Method:     "time-based+3-trial-median+control",
+			Method:     "time-based+median+control+mad",
 		},
 		Evidence: []types.Evidence{{
 			URL:     u.String(),
 			Snippet: snippet,
 			Notes: fmt.Sprintf(
-				"param=%s baseline=%s threshold=%s rtt1=%s rtt2=%s rtt3=%s median=%s",
-				p.Name, baseline, threshold, rtt1, rtt2, rtt3, med,
+				"param=%s base_median=%s base_mad=%s threshold=%s trials=%d median=%s",
+				p.Name, baseline.median, baseline.mad, threshold, len(rtts), med,
 			),
 		}},
 	}
