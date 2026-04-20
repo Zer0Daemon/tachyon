@@ -92,6 +92,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                         log.Printf("Login: authenticated as %q via %s", cfg.LoginUser, cfg.LoginURL)
                 }
         }
+        if err := verifyAuthIfConfigured(ctx, client, cfg); err != nil {
+                return err
+        }
         eng := engine.New(client, engine.Options{Threads: cfg.Threads})
         store := engine.NewEndpointStore()
         seed, _ := store.Add(cfg.Target)
@@ -1062,6 +1065,56 @@ func cleanLine(s string) string {
 func isDiscoveryFindingID(id string) bool {
         u := strings.ToUpper(strings.TrimSpace(id))
         return strings.HasPrefix(u, "D-") || strings.HasPrefix(u, "C-")
+}
+
+// verifyAuthIfConfigured probes the target URL with the client's
+// configured credentials before Phase 1 so a broken session shows up
+// as a single line at the top of the scan instead of a report full of
+// anonymous 302s. No-op when the run has no auth material (no
+// --login-url, no cookie, no bearer token, no Authorization header).
+// --auth-required upgrades a failed verification from a warning to a
+// fatal error — consistent with the rest of the flag's semantics.
+func verifyAuthIfConfigured(ctx context.Context, client *httpx.Client, cfg config.RuntimeConfig) error {
+        if !authConfigured(cfg) {
+                return nil
+        }
+        status, err := client.VerifyAuth(ctx, cfg.Target)
+        if err != nil {
+                log.Printf("Auth: verification FAILED - %s", err)
+                if cfg.AuthRequired {
+                        return fmt.Errorf("auth verification failed: %w", err)
+                }
+                return nil
+        }
+        if status.OK {
+                log.Printf("Auth: verified - %s on %s", status.Reason, status.URL)
+                return nil
+        }
+        log.Printf("Auth: verification FAILED - %s on %s", status.Reason, status.URL)
+        if cfg.AuthRequired {
+                return fmt.Errorf("auth verification failed: %s", status.Reason)
+        }
+        return nil
+}
+
+// authConfigured returns true if anything in cfg implies the scan
+// expects an authenticated session: a form-login trio, or any
+// Cookie/Authorization/Proxy-Authorization in the merged headers.
+func authConfigured(cfg config.RuntimeConfig) bool {
+        if strings.TrimSpace(cfg.LoginURL) != "" {
+                return true
+        }
+        for _, h := range cfg.AddHeaders {
+                i := strings.Index(h, ":")
+                if i <= 0 {
+                        continue
+                }
+                switch strings.ToLower(strings.TrimSpace(h[:i])) {
+                case "cookie", "authorization", "proxy-authorization":
+                        return true
+                }
+        }
+        return false
 }
 
 func buildLoginConfig(cfg config.RuntimeConfig) *httpx.LoginConfig {
