@@ -57,30 +57,35 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
                 return nil, nil, nil
         }
 
-        params := attackParams(base)
+        params := ExtractParams(base)
+        names := make([]string, 0, len(params))
+        for _, p := range params {
+                names = append(names, p.Name)
+        }
         payloads := xssPayloads(marker)
 
         // Fire blind-XSS OOB probes. The payload only triggers when rendered
         // in a victim browser somewhere downstream (admin dashboard, support
         // ticket viewer, log-search UI). That's a blind finding by nature,
         // so the OOB callback is the only observable.
-        x.fireOOB(ctx, client, base, params)
+        x.fireOOB(ctx, client, base, names)
 
         // ----------------------------------------------------------------
         // Phase A: GET parameter fuzzing.
         // ----------------------------------------------------------------
-        for _, param := range params {
+        for _, p := range params {
+                baseVal := BaselineValue(p)
                 for _, payload := range payloads {
                         baseURL := *base
                         baseQ := baseURL.Query()
-                        baseQ.Set(param, "tachyon-base")
+                        baseQ.Set(p.Name, baseVal)
                         baseQ.Set("_tachyon", randomHex(6))
                         baseURL.RawQuery = baseQ.Encode()
                         baseRsp, _ := client.Get(ctx, baseURL.String())
 
                         u := *base
                         q := u.Query()
-                        q.Set(param, payload)
+                        q.Set(p.Name, payload)
                         q.Set("_tachyon", randomHex(6))
                         u.RawQuery = q.Encode()
 
@@ -89,7 +94,7 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
                                 continue
                         }
 
-                        if f := x.evaluateReflection(ctx, client, base, param, payload, marker, marker2, "GET", u.String(), baseURL.String(), baseRsp, rsp); f != nil {
+                        if f := x.evaluateReflection(ctx, client, base, p.Name, payload, marker, marker2, baseVal, "GET", u.String(), baseURL.String(), baseRsp, rsp); f != nil {
                                 return []types.Finding{*f}, nil, nil
                         }
                 }
@@ -98,10 +103,10 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
         // ----------------------------------------------------------------
         // Phase B: POST body fuzzing — form-encoded and JSON.
         // ----------------------------------------------------------------
-        for _, param := range params {
+        for _, p := range params {
                 for _, payload := range payloads {
                         for _, bodyType := range []string{"form", "json"} {
-                                if f := x.tryPostPayload(ctx, client, base.String(), param, payload, marker, bodyType); f != nil {
+                                if f := x.tryPostPayload(ctx, client, base.String(), p.Name, payload, marker, bodyType); f != nil {
                                         return []types.Finding{*f}, nil, nil
                                 }
                         }
@@ -157,7 +162,7 @@ func (x *XSS) fireOOB(ctx context.Context, client *httpx.Client, base *url.URL, 
 // response and, if so, performs a second-stage confirm with a different marker.
 func (x *XSS) evaluateReflection(
         ctx context.Context, client *httpx.Client,
-        base *url.URL, param, payload, marker, marker2, method, reqURL, baseReqURL string,
+        base *url.URL, param, payload, marker, marker2, baseVal, method, reqURL, baseReqURL string,
         baseRsp, rsp *httpx.Response,
 ) *types.Finding {
         if rsp == nil {
@@ -207,7 +212,7 @@ func (x *XSS) evaluateReflection(
                                                 if baseRsp == nil {
                                                         return ""
                                                 }
-                                                return snippetAround(string(baseRsp.Body), "tachyon-base", 180)
+                                                return snippetAround(string(baseRsp.Body), baseVal, 180)
                                         }(),
                                         Notes: "no attack payload",
                                 },
