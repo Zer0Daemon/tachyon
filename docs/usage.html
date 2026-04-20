@@ -1375,21 +1375,42 @@ tachyon --web --bind 0.0.0.0</pre>
         sec.querySelector('.search-no-results').style.display = 'none';
       });
       searchCount.textContent = '';
+      // Reset scroll position when clearing search
+      window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
     const re = new RegExp(escapeRe(query), 'gi');
     let totalVisible = 0;
 
+    // Collect all matching elements with relevance scores
+    const matches = [];
     originals.forEach((html, el) => {
-      const matches = el.textContent.match(re);
-      if (matches) {
-        el.classList.remove('search-hidden');
-        el.innerHTML = highlightHtml(html, re);
+      const matchesFound = el.textContent.match(re);
+      if (matchesFound) {
         totalVisible++;
-      } else {
-        el.classList.add('search-hidden');
+        // Calculate relevance: exact flag name match > start of text > middle
+        let relevance = 0;
+        const flagNameEl = el.querySelector('.flag-name, .profile-tag, .check-id');
+        if (flagNameEl && flagNameEl.textContent.toLowerCase().includes(query.toLowerCase())) {
+          // Exact match in flag name gets highest relevance
+          relevance = 1000;
+          // Check for exact match (case-insensitive)
+          if (flagNameEl.textContent.toLowerCase() === query.toLowerCase()) {
+            relevance = 2000;
+          }
+        }
+        matches.push({ relevance, html, el });
       }
+    });
+
+    // Sort by relevance (highest first)
+    matches.sort((a, b) => b.relevance - a.relevance);
+
+    // Apply results in sorted order
+    matches.forEach(m => {
+      m.el.classList.remove('search-hidden');
+      m.el.innerHTML = highlightHtml(m.html, re);
     });
 
     // Per-section no-results notice
@@ -1402,6 +1423,11 @@ tachyon --web --bind 0.0.0.0</pre>
     searchCount.textContent = totalVisible
       ? `${totalVisible} result${totalVisible === 1 ? '' : 's'}`
       : 'No results';
+
+    // Scroll to first result (which is now the most relevant one)
+    if (matches.length > 0) {
+      matches[0].el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
   }
 
   searchInput.addEventListener('input', () => doSearch(searchInput.value));
