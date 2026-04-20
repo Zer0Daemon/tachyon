@@ -13,6 +13,7 @@ import (
 type htmlFinding struct {
 	ID          string
 	Severity    string
+	SevLower    string
 	Description string
 	Remediation string
 	URL         string
@@ -21,6 +22,25 @@ type htmlFinding struct {
 	Evidence    []types.Evidence
 }
 
+type htmlSeverityGroup struct {
+	Severity  string // display label (e.g. "HIGH")
+	SevLower  string // anchor-safe (e.g. "high")
+	Count     int
+	Collapsed bool // render inside <details> folded by default
+	Findings  []htmlFinding
+}
+
+type htmlSeverityCount struct {
+	Severity string
+	SevLower string
+	Count    int
+	Active   bool // at least one finding in this bucket — drives nav visibility
+}
+
+// Display order for severity sections. CRITICAL rides with HIGH in the
+// "actionable" half, INFO is the only bucket collapsed by default.
+var htmlSeverityOrder = []string{"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"}
+
 func ToHTML(results types.Results) ([]byte, error) {
 	items := make([]htmlFinding, 0, len(results.Findings))
 	for _, f := range results.Findings {
@@ -28,9 +48,14 @@ func ToHTML(results types.Results) ([]byte, error) {
 		if url == "" {
 			url = results.ScanTarget
 		}
+		sev := strings.ToUpper(strings.TrimSpace(f.Severity))
+		if sev == "" {
+			sev = "INFO"
+		}
 		items = append(items, htmlFinding{
 			ID:          f.VulnerabilityID,
-			Severity:    f.Severity,
+			Severity:    sev,
+			SevLower:    strings.ToLower(sev),
 			Description: f.Description,
 			Remediation: f.Remediation,
 			URL:         url,
@@ -40,12 +65,52 @@ func ToHTML(results types.Results) ([]byte, error) {
 		})
 	}
 
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].ID == items[j].ID {
-			return items[i].URL < items[j].URL
+	// Sort: severity → confidence (desc) → uniqueness (fewer-evidence
+	// first) → vuln ID → URL. Mirrors BakeResults so the rendered
+	// order is stable and meaningful for quick triage.
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if htmlSeverityRank(a.Severity) != htmlSeverityRank(b.Severity) {
+			return htmlSeverityRank(a.Severity) < htmlSeverityRank(b.Severity)
 		}
-		return items[i].ID < items[j].ID
+		if a.Confidence != b.Confidence {
+			return a.Confidence > b.Confidence
+		}
+		if len(a.Evidence) != len(b.Evidence) {
+			return len(a.Evidence) < len(b.Evidence)
+		}
+		if a.ID != b.ID {
+			return a.ID < b.ID
+		}
+		return a.URL < b.URL
 	})
+
+	groups := make([]htmlSeverityGroup, 0, len(htmlSeverityOrder))
+	counters := make([]htmlSeverityCount, 0, len(htmlSeverityOrder))
+	for _, sev := range htmlSeverityOrder {
+		bucket := make([]htmlFinding, 0)
+		for _, it := range items {
+			if it.Severity == sev {
+				bucket = append(bucket, it)
+			}
+		}
+		counters = append(counters, htmlSeverityCount{
+			Severity: sev,
+			SevLower: strings.ToLower(sev),
+			Count:    len(bucket),
+			Active:   len(bucket) > 0,
+		})
+		if len(bucket) == 0 {
+			continue
+		}
+		groups = append(groups, htmlSeverityGroup{
+			Severity:  sev,
+			SevLower:  strings.ToLower(sev),
+			Count:     len(bucket),
+			Collapsed: sev == "INFO",
+			Findings:  bucket,
+		})
+	}
 
 	tpl, err := template.New("report").Funcs(template.FuncMap{
 		"renderSnippet": renderSnippet,
@@ -59,13 +124,30 @@ func ToHTML(results types.Results) ([]byte, error) {
 		"Target":   results.ScanTarget,
 		"RunDate":  results.RunDate,
 		"Now":      time.Now().Format(time.RFC3339),
-		"Findings": items,
+		"Groups":   groups,
+		"Counters": counters,
 		"Count":    len(items),
 	})
 	if err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func htmlSeverityRank(sev string) int {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL":
+		return 1
+	case "HIGH":
+		return 2
+	case "MEDIUM":
+		return 3
+	case "LOW":
+		return 4
+	case "INFO":
+		return 5
+	}
+	return 6
 }
 
 const htmlTemplate = `<!doctype html>
@@ -87,6 +169,29 @@ const htmlTemplate = `<!doctype html>
     pre { white-space: pre-wrap; word-break: break-word; background: #f9fafb; padding: 10px; border-radius: 8px; border: 1px solid #eee; }
     mark.payload { background: #ffe08a; padding: 0 2px; border-radius: 3px; }
     .small { color: #6b7280; font-size: 12px; }
+
+    .summary { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 18px 0; }
+    .count-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600; text-decoration: none; color: #111; border: 1px solid transparent; }
+    .count-pill .n { font-variant-numeric: tabular-nums; }
+    .count-pill.inactive { opacity: 0.5; }
+    .count-critical { background: #fee2e2; border-color: #fca5a5; }
+    .count-high     { background: #fee4e2; border-color: #fca5a5; }
+    .count-medium   { background: #fef3c7; border-color: #fcd34d; }
+    .count-low      { background: #dbeafe; border-color: #93c5fd; }
+    .count-info     { background: #e5e7eb; border-color: #d1d5db; }
+
+    .sev-section { margin-top: 18px; }
+    .sev-section h2 { font-size: 18px; margin-bottom: 8px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
+    details.sev-section > summary { cursor: pointer; list-style: none; font-size: 18px; font-weight: 600; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; margin-bottom: 8px; }
+    details.sev-section > summary::-webkit-details-marker { display: none; }
+    details.sev-section > summary::before { content: "▸ "; color: #6b7280; }
+    details.sev-section[open] > summary::before { content: "▾ "; color: #6b7280; }
+
+    .card.sev-critical { border-left: 4px solid #dc2626; }
+    .card.sev-high     { border-left: 4px solid #ef4444; }
+    .card.sev-medium   { border-left: 4px solid #f59e0b; }
+    .card.sev-low      { border-left: 4px solid #3b82f6; }
+    .card.sev-info     { border-left: 4px solid #9ca3af; }
   </style>
 </head>
 <body>
@@ -95,33 +200,81 @@ const htmlTemplate = `<!doctype html>
     <div class="small"><strong>RunDate</strong>: {{ .RunDate }} | <strong>Generated</strong>: {{ .Now }}</div>
   </div>
 
-  <div class="grid">
-  {{ range .Findings }}
-    <div class="card">
-      <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span></div>
-      <div class="url">{{ .URL }}</div>
-      <div style="margin-top:8px;">{{ .Description }}</div>
-      {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
-      {{ if .Evidence }}
-      <div class="evidence">
-        <strong>Evidence</strong>
-        <ul>
-        {{ range .Evidence }}
-          <li>
-            <div class="small">
-              {{ if .Title }}<strong>{{ .Title }}</strong> — {{ end }}
-              {{ if .Step }}step={{ .Step }} | {{ end }}
-              {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ .Notes }}{{ end }}
-            </div>
-            {{ if .Snippet }}<pre>{{ renderSnippet .Snippet .Notes }}</pre>{{ end }}
-          </li>
-        {{ end }}
-        </ul>
-      </div>
-      {{ end }}
-    </div>
+  <div class="summary" role="navigation" aria-label="Jump to severity">
+  {{ range .Counters }}
+    {{ if .Active }}
+      <a class="count-pill count-{{ .SevLower }}" href="#sev-{{ .SevLower }}"><span class="n">{{ .Count }}</span> {{ .Severity }}</a>
+    {{ else }}
+      <span class="count-pill count-{{ .SevLower }} inactive"><span class="n">0</span> {{ .Severity }}</span>
+    {{ end }}
   {{ end }}
   </div>
+
+  {{ range .Groups }}
+    {{ if .Collapsed }}
+    <details class="sev-section" id="sev-{{ .SevLower }}">
+      <summary>{{ .Severity }} findings <span class="pill">{{ .Count }}</span></summary>
+      <div class="grid">
+      {{ range .Findings }}
+        <div class="card sev-{{ .SevLower }}">
+          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span></div>
+          <div class="url">{{ .URL }}</div>
+          <div style="margin-top:8px;">{{ .Description }}</div>
+          {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
+          {{ if .Evidence }}
+          <div class="evidence">
+            <strong>Evidence</strong>
+            <ul>
+            {{ range .Evidence }}
+              <li>
+                <div class="small">
+                  {{ if .Title }}<strong>{{ .Title }}</strong> — {{ end }}
+                  {{ if .Step }}step={{ .Step }} | {{ end }}
+                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ .Notes }}{{ end }}
+                </div>
+                {{ if .Snippet }}<pre>{{ renderSnippet .Snippet .Notes }}</pre>{{ end }}
+              </li>
+            {{ end }}
+            </ul>
+          </div>
+          {{ end }}
+        </div>
+      {{ end }}
+      </div>
+    </details>
+    {{ else }}
+    <section class="sev-section" id="sev-{{ .SevLower }}">
+      <h2>{{ .Severity }} findings <span class="pill">{{ .Count }}</span></h2>
+      <div class="grid">
+      {{ range .Findings }}
+        <div class="card sev-{{ .SevLower }}">
+          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span></div>
+          <div class="url">{{ .URL }}</div>
+          <div style="margin-top:8px;">{{ .Description }}</div>
+          {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
+          {{ if .Evidence }}
+          <div class="evidence">
+            <strong>Evidence</strong>
+            <ul>
+            {{ range .Evidence }}
+              <li>
+                <div class="small">
+                  {{ if .Title }}<strong>{{ .Title }}</strong> — {{ end }}
+                  {{ if .Step }}step={{ .Step }} | {{ end }}
+                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ .Notes }}{{ end }}
+                </div>
+                {{ if .Snippet }}<pre>{{ renderSnippet .Snippet .Notes }}</pre>{{ end }}
+              </li>
+            {{ end }}
+            </ul>
+          </div>
+          {{ end }}
+        </div>
+      {{ end }}
+      </div>
+    </section>
+    {{ end }}
+  {{ end }}
 </body>
 </html>`
 
@@ -132,4 +285,3 @@ func renderSnippet(snippet, notes string) template.HTML {
 	safe = strings.ReplaceAll(safe, "]]]", `</mark>`)
 	return template.HTML(safe)
 }
-

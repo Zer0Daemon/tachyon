@@ -1,6 +1,7 @@
 package report
 
 import (
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,11 +54,20 @@ func BakeResults(in types.Results) types.Results {
 		out.Findings[i] = enrichFinding(out.Findings[i])
 	}
 
+	// Sort order: severity → confidence (desc) → uniqueness
+	// (fewer-evidence items first, since they represent specific single
+	// hits rather than aggregated clusters) → vuln ID → URL.
 	sort.Slice(out.Findings, func(i, j int) bool {
 		a := out.Findings[i]
 		b := out.Findings[j]
 		if severityRank(a.Severity) != severityRank(b.Severity) {
 			return severityRank(a.Severity) < severityRank(b.Severity)
+		}
+		if a.Verification.Confidence != b.Verification.Confidence {
+			return a.Verification.Confidence > b.Verification.Confidence
+		}
+		if len(a.Evidence) != len(b.Evidence) {
+			return len(a.Evidence) < len(b.Evidence)
 		}
 		if a.VulnerabilityID != b.VulnerabilityID {
 			return a.VulnerabilityID < b.VulnerabilityID
@@ -154,7 +164,49 @@ func clusterKey(f types.Finding) (string, bool) {
 	if id == "X-001" && looksLikePathReflectionXSS(f) {
 		return "X-001:path-reflection-error-page", true
 	}
+	if id == "D-001" {
+		// Group by (category + normalized base path) so e.g. every hit
+		// against /server-info with varying query strings collapses to
+		// one finding. Category keeps sensitive-file apart from admin-
+		// interface even when paths happen to overlap.
+		cat := discoveryCategory(f)
+		base := normalizedBaseURL(f.Request.URL)
+		return "D-001:" + cat + ":" + base, true
+	}
 	return "", false
+}
+
+// discoveryCategory reads the category label that the discovery check
+// writes into evidence notes ("discovery category=sensitive-file" etc).
+// Falls back to "uncategorized" so findings without the marker still
+// cluster sensibly by URL.
+func discoveryCategory(f types.Finding) string {
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "category"); v != "" {
+			return v
+		}
+	}
+	return "uncategorized"
+}
+
+// normalizedBaseURL drops the query string and trailing slash so
+// /server-info?foo=1 and /server-info/ cluster together. Falls back
+// to the raw URL if parsing fails.
+func normalizedBaseURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return strings.TrimRight(raw, "/")
+	}
+	host := strings.ToLower(u.Host)
+	path := strings.TrimRight(u.Path, "/")
+	if path == "" {
+		path = "/"
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "" {
+		return host + path
+	}
+	return scheme + "://" + host + path
 }
 
 func looksLikePathReflectionXSS(f types.Finding) bool {
@@ -169,6 +221,15 @@ func looksLikePathReflectionXSS(f types.Finding) bool {
 }
 
 func mergeCluster(cluster string, group []types.Finding) types.Finding {
+	switch {
+	case strings.HasPrefix(cluster, "D-001:"):
+		return mergeDiscoveryCluster(cluster, group)
+	default:
+		return mergePathReflectionCluster(group)
+	}
+}
+
+func mergePathReflectionCluster(group []types.Finding) types.Finding {
 	base := group[0]
 	urls := make([]string, 0, len(group))
 	urlSeen := map[string]struct{}{}
@@ -199,6 +260,105 @@ func mergeCluster(cluster string, group []types.Finding) types.Finding {
 	evOut = append(evOut, sampleEvidence(allEvidence, 3)...)
 	base.Evidence = evOut
 	return base
+}
+
+// mergeDiscoveryCluster collapses multiple D-001 findings that share
+// (category, base-path) into a single finding. The merged finding
+// keeps the highest severity seen in the group, lists every distinct
+// URL as an evidence row, and puts a one-line summary up top so the
+// operator can see the aggregate at a glance.
+func mergeDiscoveryCluster(cluster string, group []types.Finding) types.Finding {
+	category := clusterCategoryFromKey(cluster)
+
+	base := group[0]
+	urls := make([]string, 0, len(group))
+	urlSeen := map[string]struct{}{}
+	for _, f := range group {
+		u := strings.TrimSpace(f.Request.URL)
+		if u != "" {
+			if _, ok := urlSeen[u]; !ok {
+				urlSeen[u] = struct{}{}
+				urls = append(urls, u)
+			}
+		}
+		base = mergeFinding(base, f)
+	}
+	sort.Strings(urls)
+
+	basePath := clusterBasePathFromKey(cluster)
+	if len(urls) > 1 {
+		base.Description = "Discovery cluster: " + humanizeCategory(category) +
+			" at " + basePath + " (" + strconv.Itoa(len(urls)) + " variants)"
+	} else {
+		base.Description = "Discovery: " + humanizeCategory(category) + " at " + basePath
+	}
+	base.Verification.Method = strings.Trim(base.Verification.Method+"+grouped-by-base-path", "+")
+
+	evOut := make([]types.Evidence, 0, len(urls)+1)
+	evOut = append(evOut, types.Evidence{
+		Step:    "summary",
+		Title:   "Discovery Cluster",
+		URL:     base.Request.URL,
+		Notes:   "category=" + category + " base=" + basePath + " variants=" + strconv.Itoa(len(urls)),
+		Snippet: strings.Join(sampleStrings(urls, 5), ", "),
+	})
+	// One concise evidence row per distinct URL, capped so huge clusters
+	// don't swamp the renderer.
+	for i, u := range urls {
+		if i >= 20 {
+			evOut = append(evOut, types.Evidence{
+				Step:  "evidence",
+				Title: "…",
+				Notes: "truncated: " + strconv.Itoa(len(urls)-20) + " more variants omitted",
+			})
+			break
+		}
+		evOut = append(evOut, types.Evidence{
+			Step:  "evidence",
+			Title: "Discovered variant",
+			URL:   u,
+		})
+	}
+	base.Evidence = evOut
+	return base
+}
+
+// clusterCategoryFromKey extracts the category segment from a
+// "D-001:<category>:<base>" cluster key.
+func clusterCategoryFromKey(key string) string {
+	trimmed := strings.TrimPrefix(key, "D-001:")
+	i := strings.Index(trimmed, ":")
+	if i < 0 {
+		return trimmed
+	}
+	return trimmed[:i]
+}
+
+// clusterBasePathFromKey extracts the base URL segment from a
+// "D-001:<category>:<base>" cluster key.
+func clusterBasePathFromKey(key string) string {
+	trimmed := strings.TrimPrefix(key, "D-001:")
+	i := strings.Index(trimmed, ":")
+	if i < 0 || i == len(trimmed)-1 {
+		return ""
+	}
+	return trimmed[i+1:]
+}
+
+// humanizeCategory turns an internal category label into something
+// presentable in a finding description.
+func humanizeCategory(cat string) string {
+	switch cat {
+	case "sensitive-file":
+		return "Sensitive file exposed"
+	case "sensitive-file-restricted":
+		return "Sensitive file present (restricted)"
+	case "admin-interface":
+		return "Admin / management interface"
+	case "admin-interface-restricted":
+		return "Admin / management interface (restricted)"
+	}
+	return cat
 }
 
 func sampleEvidence(in []types.Evidence, n int) []types.Evidence {
