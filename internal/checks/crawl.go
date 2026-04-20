@@ -85,7 +85,10 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		if u == nil || !sameHost(base, u) {
 			return
 		}
-		s := u.String()
+		s := normalizeURL(u)
+		if s == "" {
+			return
+		}
 		if _, ok := seenEndpoints[s]; ok {
 			return
 		}
@@ -124,7 +127,11 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		depth int
 	}
 	seenPages := map[string]struct{}{}
-	queue := []queueItem{{u: ep.URL, depth: 0}}
+	startURL := ep.URL
+	if n := normalizeURL(base); n != "" {
+		startURL = n
+	}
+	queue := []queueItem{{u: startURL, depth: 0}}
 	pagesVisited := 0
 	maxDepth := c.MaxDepth
 	if maxDepth <= 0 {
@@ -157,6 +164,15 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 
 		scanForEmails(body, item.u)
 
+		// Resolve relative URLs against the page we actually fetched,
+		// not the seed URL — otherwise links on deeper pages resolve
+		// against the wrong directory (e.g. "foo" on /a/b/page would
+		// resolve to /foo instead of /a/b/foo).
+		pageBase, err := url.Parse(item.u)
+		if err != nil || pageBase == nil {
+			pageBase = base
+		}
+
 		// href/src extraction
 		for _, m := range hrefLike.FindAllStringSubmatch(body, -1) {
 			if len(m) < 3 {
@@ -174,13 +190,22 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			if err != nil {
 				continue
 			}
-			resolved := base.ResolveReference(u)
-			addEndpoint(resolved)
-			if strings.EqualFold(m[1], "src") && looksLikeJS(resolved.Path) {
-				scripts = append(scripts, resolved.String())
+			resolved := pageBase.ResolveReference(u)
+			if resolved.Scheme != "http" && resolved.Scheme != "https" {
+				continue
 			}
-			if item.depth < maxDepth && looksLikeNavigablePath(resolved.Path) {
-				queue = append(queue, queueItem{u: resolved.String(), depth: item.depth + 1})
+			resolved.Fragment = ""
+			addEndpoint(resolved)
+			isHref := strings.EqualFold(m[1], "href")
+			isSrc := strings.EqualFold(m[1], "src")
+			if isSrc && looksLikeJS(resolved.Path) {
+				scripts = append(scripts, normalizeURL(resolved))
+			}
+			// Only follow href-style links for crawl expansion, and
+			// only when they stay on the same host. src attributes
+			// point at assets/scripts, not navigation targets.
+			if isHref && item.depth < maxDepth && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
+				queue = append(queue, queueItem{u: normalizeURL(resolved), depth: item.depth + 1})
 			}
 		}
 
@@ -194,7 +219,11 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			if err != nil {
 				continue
 			}
-			resolved := base.ResolveReference(u)
+			resolved := pageBase.ResolveReference(u)
+			if resolved.Scheme != "http" && resolved.Scheme != "https" {
+				continue
+			}
+			resolved.Fragment = ""
 			params := parseFormInputNames(fm)
 			if len(params) > 0 {
 				q := resolved.Query()
@@ -206,8 +235,8 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 				resolved.RawQuery = q.Encode()
 			}
 			addEndpoint(resolved)
-			if item.depth < maxDepth && strings.EqualFold(method, "get") && looksLikeNavigablePath(resolved.Path) {
-				queue = append(queue, queueItem{u: resolved.String(), depth: item.depth + 1})
+			if item.depth < maxDepth && strings.EqualFold(method, "get") && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
+				queue = append(queue, queueItem{u: normalizeURL(resolved), depth: item.depth + 1})
 			}
 		}
 
@@ -217,7 +246,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			if err != nil {
 				continue
 			}
-			addEndpoint(base.ResolveReference(rel))
+			addEndpoint(pageBase.ResolveReference(rel))
 		}
 	}
 
@@ -368,6 +397,26 @@ func sameHost(a, b *url.URL) bool {
 		return false
 	}
 	return strings.EqualFold(a.Host, b.Host) && strings.EqualFold(a.Scheme, b.Scheme)
+}
+
+// normalizeURL produces a stable string form for deduplication. It strips
+// fragments (which never hit the wire), lowercases scheme and host, and
+// drops default ports — so /page, /page#top, HTTP://HOST/page, and
+// http://host:80/page all collapse to one entry.
+func normalizeURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	n := *u
+	n.Fragment = ""
+	n.Scheme = strings.ToLower(n.Scheme)
+	host := strings.ToLower(n.Host)
+	if (n.Scheme == "http" && strings.HasSuffix(host, ":80")) ||
+		(n.Scheme == "https" && strings.HasSuffix(host, ":443")) {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	n.Host = host
+	return n.String()
 }
 
 func looksLikeJS(path string) bool {
