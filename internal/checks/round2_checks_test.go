@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -122,18 +124,29 @@ func TestSSTI_DetectsArithmeticEvaluation(t *testing.T) {
 }
 
 // fakeTemplateEngine rudimentarily simulates a server-side template
-// engine: it replaces known math expressions with their result.
-// Good enough to fire the I-001 detector without wiring a real engine.
+// engine by actually evaluating arithmetic in known delimiters. The
+// real I-001 detector uses per-request randomized factors, so a static
+// lookup table won't fire it — we have to evaluate whatever arithmetic
+// the probe sends.
+//
+// Patterns handled:
+//   - {{N*M}}      (Jinja2/Twig/Handlebars + " N*M " spaced variant)
+//   - ${N*M}       (FreeMarker/Mako/JSP-EL)
+//   - <%= N*M %>   (ERB)
 func fakeTemplateEngine(input string) string {
-	replacements := map[string]string{
-		"{{7*7}}":       "49",
-		"{{8*8}}":       "64",
-		"${7*7}":        "49",
-		"<%= 7*7 %>":    "49",
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`\{\{\s*(\d+)\s*\*\s*(\d+)\s*\}\}`),
+		regexp.MustCompile(`\$\{\s*(\d+)\s*\*\s*(\d+)\s*\}`),
+		regexp.MustCompile(`<%=\s*(\d+)\s*\*\s*(\d+)\s*%>`),
 	}
 	out := input
-	for k, v := range replacements {
-		out = strings.ReplaceAll(out, k, v)
+	for _, re := range patterns {
+		out = re.ReplaceAllStringFunc(out, func(match string) string {
+			m := re.FindStringSubmatch(match)
+			a, _ := strconv.Atoi(m[1])
+			b, _ := strconv.Atoi(m[2])
+			return strconv.Itoa(a * b)
+		})
 	}
 	return out
 }

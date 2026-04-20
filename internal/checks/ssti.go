@@ -32,6 +32,7 @@ package checks
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"net/url"
 	"strings"
@@ -50,38 +51,70 @@ func (s *SSTI) ID() string          { return "I-001" }
 func (s *SSTI) Name() string        { return "SSTI Scanner" }
 func (s *SSTI) Description() string { return "Detects server-side template injection by evaluating arithmetic payloads" }
 
-// sstiProbe pairs a payload with the expected evaluated string.
-// The expected string is deliberately distinctive — using 7*7=49 and
-// 8*7=56 means a body containing the literal numbers unrelated to
-// templating is very unlikely to false-positive. For extra safety we
-// also require that the raw payload does NOT appear in the response.
+// sstiProbe pairs a randomized payload with the expected evaluated string.
+// Using per-request random factors (product >= 1000) makes the expected
+// value highly distinctive — the chance of it appearing in an unrelated
+// page by coincidence is negligible, and the chance of the baseline page
+// already containing it is vanishingly small. Combined with the literal-
+// payload guard this gives a three-way gate: expected in body, expected
+// not in baseline, payload not reflected literally.
 type sstiProbe struct {
 	payload      string
 	expected     string
 	engineHint   string
-	literalGuard string // string that must NOT appear (usually = payload)
+	literalGuard string
 }
 
-var sstiProbes = []sstiProbe{
-	// Jinja2 / Twig / Handlebars (evaluating) — 7*7
-	{payload: "{{7*7}}", expected: "49", engineHint: "jinja2|twig|handlebars", literalGuard: "{{7*7}}"},
-	// Jinja/Twig — 8*7 (second distinct number to reduce FP risk)
-	{payload: "{{8*7}}", expected: "56", engineHint: "jinja2|twig", literalGuard: "{{8*7}}"},
-	// FreeMarker / Mako
-	{payload: "${7*7}", expected: "49", engineHint: "freemarker|mako|jsp-el", literalGuard: "${7*7}"},
-	{payload: "${8*7}", expected: "56", engineHint: "freemarker|mako|jsp-el", literalGuard: "${8*7}"},
-	// ERB (Ruby)
-	{payload: "<%= 7*7 %>", expected: "49", engineHint: "erb", literalGuard: "<%= 7*7 %>"},
+// sstiProbeTemplate describes how to render a probe for a given pair
+// of random factors. `render(a, b)` returns the payload; expected is
+// always fmt.Sprint(a*b).
+type sstiProbeTemplate struct {
+	render     func(a, b int) string
+	engineHint string
+}
+
+var sstiProbeTemplates = []sstiProbeTemplate{
+	// Jinja2 / Twig / Handlebars (evaluating)
+	{render: func(a, b int) string { return fmt.Sprintf("{{%d*%d}}", a, b) }, engineHint: "jinja2|twig|handlebars"},
+	{render: func(a, b int) string { return fmt.Sprintf("{{ %d*%d }}", a, b) }, engineHint: "jinja2|twig|tornado"},
+	// FreeMarker / Mako / JSP EL
+	{render: func(a, b int) string { return fmt.Sprintf("${%d*%d}", a, b) }, engineHint: "freemarker|mako|jsp-el"},
+	// ERB (Ruby) — narrow, rarely ambiguous
+	{render: func(a, b int) string { return fmt.Sprintf("<%%= %d*%d %%>", a, b) }, engineHint: "erb"},
 	// Velocity
-	{payload: "#set($x=7*7)$x", expected: "49", engineHint: "velocity", literalGuard: "#set($x=7*7)$x"},
+	{render: func(a, b int) string { return fmt.Sprintf("#set($x=%d*%d)$x", a, b) }, engineHint: "velocity"},
 	// Smarty
-	{payload: "{math equation='7*7'}", expected: "49", engineHint: "smarty", literalGuard: "{math equation='7*7'}"},
-	// Tornado (Python)
-	{payload: "{{ 7*7 }}", expected: "49", engineHint: "tornado|jinja2", literalGuard: "{{ 7*7 }}"},
-	// JSP EL (plain, no ${} chars)
-	{payload: "${7*7}", expected: "49", engineHint: "jsp-el", literalGuard: "${7*7}"},
+	{render: func(a, b int) string { return fmt.Sprintf("{math equation='%d*%d'}", a, b) }, engineHint: "smarty"},
 	// Pug / Jade
-	{payload: "#{7*7}", expected: "49", engineHint: "pug", literalGuard: "#{7*7}"},
+	{render: func(a, b int) string { return fmt.Sprintf("#{%d*%d}", a, b) }, engineHint: "pug"},
+}
+
+// buildSSTIProbes instantiates every template with a fresh pair of
+// random factors whose product is >= 1000. Each call returns a new
+// slice, so baseline comparisons can't be fooled by the page containing
+// last run's expected value.
+func buildSSTIProbes() []sstiProbe {
+	probes := make([]sstiProbe, 0, len(sstiProbeTemplates))
+	for _, t := range sstiProbeTemplates {
+		a, b := randFactor(), randFactor()
+		payload := t.render(a, b)
+		probes = append(probes, sstiProbe{
+			payload:      payload,
+			expected:     fmt.Sprintf("%d", a*b),
+			engineHint:   t.engineHint,
+			literalGuard: payload,
+		})
+	}
+	return probes
+}
+
+// randFactor returns a random integer in [32, 99]. Two such factors
+// multiplied together yield a product >= 1024, which is distinctive
+// enough that incidental appearances in a page are extremely rare.
+func randFactor() int {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	return 32 + int(b[0])%68
 }
 
 func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
@@ -101,18 +134,42 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 	// callback even when arithmetic output is swallowed.
 	s.fireOOB(ctx, client, base, names)
 
-	// Baseline: so we can detect cases where the expected string (e.g. "49")
-	// already appears in the page and would otherwise FP.
+	// Baseline: pull the page once with no injection so we can reject
+	// probes whose expected arithmetic output already sits in the page.
 	baseRsp, _ := client.Get(ctx, ep.URL)
 	var baseBody string
 	if baseRsp != nil {
 		baseBody = string(baseRsp.Body)
 	}
 
+	// Dedup by parameter: one SSTI finding per (endpoint, param, I-001)
+	// even if several probe variants evaluate. The engine hint captured
+	// on the winning probe is representative.
+	reported := map[string]bool{}
+	var findings []types.Finding
+
 	for _, p := range params {
-		for _, probe := range sstiProbes {
+		if reported[p.Name] {
+			continue
+		}
+		// Fresh randomized probes per parameter — the baseline check
+		// becomes meaningless if two params share expected values by
+		// accident.
+		probes := buildSSTIProbes()
+
+		for _, probe := range probes {
 			if ctx.Err() != nil {
+				if len(findings) > 0 {
+					return findings, nil, nil
+				}
 				return nil, nil, nil
+			}
+
+			// Hard gate 1: baseline must not already contain the
+			// expected product. If it does, any later "hit" is not
+			// attributable to template evaluation.
+			if strings.Contains(baseBody, probe.expected) {
+				continue
 			}
 
 			u := *base
@@ -127,65 +184,73 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 			}
 			body := string(rsp.Body)
 
+			// Hard gate 2: expected arithmetic output must appear.
 			if !strings.Contains(body, probe.expected) {
 				continue
 			}
-			// If the raw payload is still present, the engine didn't eval —
-			// this is reflection, not SSTI.
+			// Hard gate 3: raw payload must NOT appear verbatim — if
+			// it does, the engine didn't evaluate, this is reflection.
 			if probe.literalGuard != "" && strings.Contains(body, probe.literalGuard) {
 				continue
 			}
-			// If the baseline page already contained "49" (or whatever),
-			// we can't attribute it to template evaluation.
-			if strings.Contains(baseBody, probe.expected) {
-				// Look harder: demand the expected sit where the payload was.
-				// If the surrounding context looks like our injection location,
-				// keep going; otherwise skip this probe.
-				if !expectedNearInjectionPoint(body, probe.expected, p.Name) {
-					continue
-				}
-			}
 
-			return []types.Finding{s.buildFinding(ep.URL, u.String(), p.Name, probe, rsp, body)}, nil, nil
+			// Disambiguate engine for ambiguous hints ({{...}} fires on
+			// Jinja2, Twig, Handlebars, Tornado). Narrowing is best-
+			// effort; if it fails we keep the ambiguous label rather
+			// than falsely claiming a specific engine.
+			engineLabel := s.narrowEngine(ctx, client, base, p, probe.engineHint, baseBody)
+
+			findings = append(findings, s.buildFinding(ep.URL, u.String(), p.Name, probe, engineLabel, rsp, body))
+			reported[p.Name] = true
+			break
 		}
 	}
-	return nil, nil, nil
+	if len(findings) == 0 {
+		return nil, nil, nil
+	}
+	return findings, nil, nil
 }
 
-// expectedNearInjectionPoint is a weak heuristic for noisy pages that
-// contain the expected string outside of our injection point. It returns
-// true if `expected` appears at least once in a position where the
-// injected param value is likely to have landed. In the common case
-// where a page simply echoes the value we sent, the reflected expected
-// output will almost always be adjacent to our random cache-buster,
-// giving us a high-confidence anchor. If it doesn't find such a case,
-// we fall back to letting the probe fail — false negatives here are
-// much better than FPs on arithmetic-heavy pages.
-func expectedNearInjectionPoint(body, expected, param string) bool {
-	// Find all occurrences of expected and confirm at least one has
-	// the parameter name nearby, which strongly implies it's being
-	// rendered from our input.
-	for i := 0; i < len(body); {
-		j := strings.Index(body[i:], expected)
-		if j < 0 {
-			return false
-		}
-		pos := i + j
-		start := pos - 120
-		if start < 0 {
-			start = 0
-		}
-		end := pos + 120
-		if end > len(body) {
-			end = len(body)
-		}
-		window := body[start:end]
-		if strings.Contains(window, param) {
-			return true
-		}
-		i = pos + len(expected)
+// narrowEngine runs an engine-specific disambiguator when the winning
+// probe's engine hint covers multiple engines. It returns a refined
+// label, or the original hint if disambiguation is inconclusive. The
+// heuristic leans on Python-style string multiplication ({{7*'ab'}}):
+//   - Jinja2 / Tornado evaluate and emit "ababababababab" (7× repeat)
+//   - Twig coerces the string to 0 and emits "0"
+//   - Handlebars doesn't evaluate arithmetic at all
+func (s *SSTI) narrowEngine(ctx context.Context, client *httpx.Client, base *url.URL, p Param, hint, baseBody string) string {
+	if !strings.Contains(hint, "jinja2") || !strings.Contains(hint, "|") {
+		return hint
 	}
-	return false
+	marker := randomHex(4)
+	expected := strings.Repeat(marker, 7)
+	// Don't narrow if the marker's repeat form is already in the baseline.
+	if strings.Contains(baseBody, expected) {
+		return hint
+	}
+	payload := fmt.Sprintf("{{7*'%s'}}", marker)
+
+	u := *base
+	q := u.Query()
+	q.Set(p.Name, payload)
+	q.Set("_tachyon", randomHex(6))
+	u.RawQuery = q.Encode()
+
+	rsp, err := client.Get(ctx, u.String())
+	if err != nil || rsp == nil {
+		return hint
+	}
+	body := string(rsp.Body)
+	if strings.Contains(body, payload) {
+		return hint
+	}
+	if strings.Contains(body, expected) {
+		if strings.Contains(hint, "tornado") {
+			return "jinja2|tornado"
+		}
+		return "jinja2"
+	}
+	return hint
 }
 
 // sstiOOBTemplates are engine-specific payloads that reach out to an OOB
@@ -241,6 +306,7 @@ func (s *SSTI) fireOOB(ctx context.Context, client *httpx.Client, base *url.URL,
 func (s *SSTI) buildFinding(
 	epURL, injURL, param string,
 	probe sstiProbe,
+	engineLabel string,
 	rsp *httpx.Response,
 	body string,
 ) types.Finding {
@@ -258,13 +324,13 @@ func (s *SSTI) buildFinding(
 	return types.Finding{
 		VulnerabilityID: "I-001",
 		Severity:        "CRITICAL",
-		Description:     fmt.Sprintf("Server-side template injection at %s (param=%s, engine=%s)", epURL, param, probe.engineHint),
+		Description:     fmt.Sprintf("Server-side template injection at %s (param=%s, engine=%s)", epURL, param, engineLabel),
 		Remediation:     "Never pass untrusted input into a template engine as template source. Use variable substitution APIs (context dicts) rather than string interpolation into templates, and sandbox the engine where possible.",
 		Request:         types.ScanRequest{URL: injURL, Method: "GET"},
 		Verification: types.Verification{
 			Status:     "verified",
-			Confidence: 0.92,
-			Method:     "template-arithmetic-eval",
+			Confidence: 0.95,
+			Method:     "template-arithmetic-eval+baseline-diff",
 		},
 		Evidence: []types.Evidence{{
 			Step:       "trigger",
@@ -272,7 +338,7 @@ func (s *SSTI) buildFinding(
 			URL:        injURL,
 			StatusCode: rsp.StatusCode,
 			Snippet:    snippet,
-			Notes:      fmt.Sprintf("param=%s payload=%q eval_to=%s engine_hint=%s", param, probe.payload, probe.expected, probe.engineHint),
+			Notes:      fmt.Sprintf("param=%s payload=%q eval_to=%s engine=%s", param, probe.payload, probe.expected, engineLabel),
 		}},
 	}
 }
