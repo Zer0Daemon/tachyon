@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -115,9 +116,26 @@ func (s *SQLInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 
 			sig := isSQLInjectionVulnerable(rsp)
 			diff := differentialSignal(baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt)
-			if sig || diff.strong {
-				return []types.Finding{s.buildFinding(ctx, client, ep.URL, u.String(), p, payload, "GET", rsp, baseCode, baseLen, baseRTT, rtt, sig, diff)}, nil, nil
+			if !sig && !diff.moderate && !diff.strong {
+				continue
 			}
+
+			// Require 2 signals before emitting a finding. Cheap signals
+			// first (status/error + stability), escalate to directional
+			// and boolean only when still under the threshold.
+			sigs := sqlSignals{errorSig: sig, diffStrong: diff.strong, diffModerate: diff.moderate}
+			sigs.stable = s.stabilityConfirm(ctx, client, u.String())
+			if sigs.count() < 2 {
+				sigs.directional = s.directionalConfirm(ctx, client, *base, p, payload)
+			}
+			if sigs.count() < 2 {
+				sigs.boolean = s.booleanConfirm(ctx, client, *base, p)
+			}
+			if sigs.count() < 2 {
+				continue
+			}
+
+			return []types.Finding{s.buildFinding(ctx, client, ep.URL, u.String(), p, payload, "GET", rsp, baseCode, baseLen, baseRTT, rtt, sigs)}, nil, nil
 		}
 	}
 
@@ -226,91 +244,123 @@ func (s *SQLInjection) tryPostPayload(ctx context.Context, client *httpx.Client,
 	}
 }
 
-// buildFinding constructs a fully verified finding from a GET injection hit.
+// sqlSignals tracks every independent detection signal we've gathered
+// for a candidate injection. The 2-signals-to-emit rule operates on
+// count(), and the confidence / status decision in buildFinding maps
+// off the specific bits — not every signal carries the same weight.
+type sqlSignals struct {
+	errorSig     bool
+	diffStrong   bool // status-code flip vs baseline — strong by itself
+	diffModerate bool // length delta only — never sufficient on its own
+	stable       bool
+	directional  bool
+	boolean      bool
+	timeBased    bool
+}
+
+// count returns the number of injection-evidence signals present.
+// diffModerate is NOT counted: length deltas alone are too noisy to
+// stand in as a signal under the 2-signal rule. stable IS counted
+// because a reproducible anomaly is much better than a flaky one,
+// but buildFinding caps confidence when stable is the only partner.
+func (s sqlSignals) count() int {
+	n := 0
+	for _, b := range []bool{s.errorSig, s.diffStrong, s.stable, s.directional, s.boolean, s.timeBased} {
+		if b {
+			n++
+		}
+	}
+	return n
+}
+
+// injectionEvidence returns true when we have at least one signal that
+// directly evidences injection (not just response variability). errorSig,
+// directional, boolean, and timeBased all qualify; diff and stable do
+// not — a page can differ run-to-run or stay stable without any actual
+// injection happening.
+func (s sqlSignals) injectionEvidence() bool {
+	return s.errorSig || s.directional || s.boolean || s.timeBased
+}
+
+// buildFinding constructs a finding from pre-collected signals. The
+// caller has already gated on `signals >= 2`; this function only
+// decides status, confidence, and method-string.
 func (s *SQLInjection) buildFinding(
 	ctx context.Context, client *httpx.Client,
 	epURL, injURL string, p Param, payload, method string,
 	rsp *httpx.Response,
 	baseCode, baseLen int, baseRTT, rtt time.Duration,
-	sig bool, diff diffInfo,
+	sigs sqlSignals,
 ) types.Finding {
 	param := p.Name
-	status := "suspected"
-	conf := 0.78
-	m := "error-signature"
-	if !sig && diff.strong {
-		m = "differential"
-	}
-	if sig && diff.strong {
-		conf = 0.90
-		m = "error-signature+differential"
-	} else if diff.moderate {
-		conf = 0.85
-		m = m + "+differential"
-	}
-
 	base, _ := url.Parse(epURL)
 
-	stable := s.stabilityConfirm(ctx, client, injURL)
-	if stable {
-		conf = maxf(conf, 0.90)
-		m = m + "+stable"
-	}
-
-	directional := s.directionalConfirm(ctx, client, *base, p, payload)
-	if directional {
-		conf = maxf(conf, 0.92)
-		m = m + "+directional"
-	}
-
-	// Boolean-based confirmation: compare AND-1=1 (true) vs AND-1=2
-	// (false) against a benign baseline. This is the strongest
-	// independent signal because it's orthogonal to error strings and
-	// timing — an app that silently concatenates input will show a
-	// row-count-driven response delta even when it swallows every
-	// error and sleeps nothing.
-	boolean := s.booleanConfirm(ctx, client, *base, p)
-	if boolean {
-		conf = maxf(conf, 0.93)
-		m = m + "+boolean"
-	}
-
-	timeVerified := false
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 8*time.Second {
-		if s.timeBasedConfirm(ctx, client, *base, p) {
-			timeVerified = true
-			status = "verified"
-			conf = 0.95
-			m = m + "+time-based"
+	// Time-based confirmation happens last because it's the most
+	// expensive; only run it if we still have budget.
+	if !sigs.timeBased {
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 8*time.Second {
+			if s.timeBasedConfirm(ctx, client, *base, p) {
+				sigs.timeBased = true
+			}
 		}
 	}
 
-	// Promote to "verified" when at least two independent signals
-	// agree. The original gate required stable+directional+sig/diff;
-	// boolean counts as an equal-rank replacement for either stable
-	// or directional, since it's statistically independent of both.
-	if status != "verified" {
-		signals := 0
-		if sig {
-			signals++
+	// Method string lists every contributing signal for traceability.
+	parts := make([]string, 0, 6)
+	if sigs.errorSig {
+		parts = append(parts, "error-signature")
+	}
+	if sigs.diffStrong {
+		parts = append(parts, "differential-strong")
+	} else if sigs.diffModerate {
+		parts = append(parts, "differential-moderate")
+	}
+	if sigs.stable {
+		parts = append(parts, "stable")
+	}
+	if sigs.directional {
+		parts = append(parts, "directional")
+	}
+	if sigs.boolean {
+		parts = append(parts, "boolean")
+	}
+	if sigs.timeBased {
+		parts = append(parts, "time-based")
+	}
+	methodStr := strings.Join(parts, "+")
+
+	// Confidence ladder. The gate guarantees count() >= 2; the question
+	// here is how strong those two+ signals are.
+	status := "suspected"
+	conf := 0.75
+
+	switch {
+	case sigs.timeBased:
+		// Time-based is essentially proof of code execution on the DB.
+		status = "verified"
+		conf = 0.95
+	case sigs.boolean && sigs.errorSig:
+		// Two independent injection-evidence signals — gold standard.
+		status = "verified"
+		conf = 0.94
+	case sigs.count() >= 3 && sigs.injectionEvidence():
+		status = "verified"
+		conf = 0.92
+	case sigs.boolean || sigs.directional:
+		conf = 0.85
+	case sigs.errorSig:
+		conf = 0.82
+	}
+
+	// Diff-lean cap: when no injection-evidence signal is present, the
+	// combined signal is "the response is different and reproducible"
+	// — worth reporting but explicitly uncertain. Cap confidence low
+	// and never mark verified.
+	if !sigs.injectionEvidence() {
+		if conf > 0.60 {
+			conf = 0.60
 		}
-		if diff.strong {
-			signals++
-		}
-		if stable {
-			signals++
-		}
-		if directional {
-			signals++
-		}
-		if boolean {
-			signals++
-		}
-		if signals >= 3 && (sig || diff.strong || boolean) {
-			status = "verified"
-			conf = maxf(conf, 0.94)
-			m = m + "+verified"
-		}
+		status = "suspected"
 	}
 
 	u, _ := url.Parse(injURL)
@@ -326,14 +376,14 @@ func (s *SQLInjection) buildFinding(
 		Remediation:     "Use parameterised queries/prepared statements and validate all input.",
 		Request:         types.ScanRequest{URL: reqURL, Method: method},
 		HTTPResponse:    rsp.Body,
-		Verification:    types.Verification{Status: status, Confidence: conf, Method: m},
+		Verification:    types.Verification{Status: status, Confidence: conf, Method: methodStr},
 		Evidence: []types.Evidence{{
 			URL:        reqURL,
 			StatusCode: rsp.StatusCode,
 			Snippet:    firstMatchSnippet(strings.ToLower(string(rsp.Body)), 200),
 			Notes: fmt.Sprintf(
-				"param=%s base_code=%d base_len=%d base_rtt=%s inj_code=%d inj_len=%d inj_rtt=%s stable=%t directional=%t boolean=%t time_based=%t",
-				param, baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt, stable, directional, boolean, timeVerified,
+				"param=%s base_code=%d base_len=%d base_rtt=%s inj_code=%d inj_len=%d inj_rtt=%s signals=%d stable=%t directional=%t boolean=%t time_based=%t",
+				param, baseCode, baseLen, baseRTT, rsp.StatusCode, len(rsp.Body), rtt, sigs.count(), sigs.stable, sigs.directional, sigs.boolean, sigs.timeBased,
 			),
 		}},
 	}
@@ -348,6 +398,12 @@ type diffInfo struct {
 	strong   bool
 }
 
+// differentialSignal compares a candidate response against the baseline.
+// Only a status-code change ever earns the "strong" flag — large length
+// deltas on their own correlate poorly with actual injection (dynamic
+// content, pagination, ads, A/B variants all create them), so they
+// remain "moderate" and must be corroborated by another signal under
+// the 2-signal rule.
 func differentialSignal(baseCode, baseLen int, baseRTT time.Duration, injCode, injLen int, injRTT time.Duration) diffInfo {
 	if baseCode != 0 && injCode != baseCode {
 		return diffInfo{moderate: true, strong: true}
@@ -355,7 +411,7 @@ func differentialSignal(baseCode, baseLen int, baseRTT time.Duration, injCode, i
 	if baseLen > 0 {
 		delta := float64(abs(injLen-baseLen)) / float64(baseLen)
 		if delta > 0.35 {
-			return diffInfo{moderate: true, strong: true}
+			return diffInfo{moderate: true}
 		}
 		if delta > 0.20 {
 			return diffInfo{moderate: true}
@@ -382,11 +438,7 @@ func (s *SQLInjection) stabilityConfirm(ctx context.Context, client *httpx.Clien
 	if isSQLInjectionVulnerable(r1) && isSQLInjectionVulnerable(r2) {
 		return true
 	}
-	l1, l2 := len(r1.Body), len(r2.Body)
-	if l1 == 0 || l2 == 0 {
-		return false
-	}
-	return float64(abs(l2-l1))/float64(l1) < 0.10
+	return bodiesSimilar(r1.Body, r2.Body)
 }
 
 func (s *SQLInjection) directionalConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param, payload string) bool {
@@ -498,12 +550,47 @@ func (s *SQLInjection) fetchWithParam(ctx context.Context, client *httpx.Client,
 	return rsp
 }
 
+// dynamicTokenRxs strip per-request noise before similarity comparison.
+// Boolean-diff detection hinges on being able to tell "same logical
+// page" from "a row is missing". Without normalization, CSRF tokens,
+// timestamps, request IDs, and cache-busting numbers cause bodiesSimilar
+// to return false for responses that are logically identical, which
+// breaks the `similar(benign,true) && !similar(benign,false)` rule.
+var dynamicTokenRxs = []*regexp.Regexp{
+	// UUIDs
+	regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`),
+	// ISO-8601 timestamps (with optional timezone)
+	regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[tT ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:?\d{2})?\b`),
+	// Plain dates
+	regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}\b`),
+	// Long hex blobs (CSRF tokens, session IDs, hashes)
+	regexp.MustCompile(`\b[0-9a-f]{16,}\b`),
+	// Long numeric IDs (epoch ms, sequence numbers)
+	regexp.MustCompile(`\b\d{10,}\b`),
+}
+
+var whitespaceRunRx = regexp.MustCompile(`\s+`)
+
+// normalizeBodyForCompare strips dynamic tokens and collapses whitespace
+// so similarity comparisons aren't fooled by per-request cosmetics.
+// Returns the normalized string; original body is untouched.
+func normalizeBodyForCompare(body []byte) string {
+	s := strings.ToLower(string(body))
+	for _, rx := range dynamicTokenRxs {
+		s = rx.ReplaceAllString(s, "")
+	}
+	s = whitespaceRunRx.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
 // bodiesSimilar returns true when two response bodies are close enough
-// in length to be treated as the same logical page. 10% tolerance
-// absorbs timestamps, CSRF tokens, and other per-request noise without
-// collapsing boolean-diff signal from a missing result row.
+// to be treated as the same logical page, after dynamic-token stripping.
+// Works on normalized length: 8% tolerance. Tighter than the raw-body
+// version because we've removed the main source of benign drift.
 func bodiesSimilar(a, b []byte) bool {
-	la, lb := len(a), len(b)
+	na := normalizeBodyForCompare(a)
+	nb := normalizeBodyForCompare(b)
+	la, lb := len(na), len(nb)
 	if la == 0 || lb == 0 {
 		return la == lb
 	}
@@ -511,7 +598,7 @@ func bodiesSimilar(a, b []byte) bool {
 	if lb > maxLen {
 		maxLen = lb
 	}
-	return float64(abs(la-lb))/float64(maxLen) < 0.10
+	return float64(abs(la-lb))/float64(maxLen) < 0.08
 }
 
 func (s *SQLInjection) timeBasedConfirm(ctx context.Context, client *httpx.Client, base url.URL, p Param) bool {
@@ -664,13 +751,6 @@ func isSQLInjectionVulnerable(rsp *httpx.Response) bool {
 		}
 	}
 	return false
-}
-
-func maxf(a, b float64) float64 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func abs(x int) int {
