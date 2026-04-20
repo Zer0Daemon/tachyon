@@ -73,8 +73,20 @@ var endpointLike = regexp.MustCompile(`(?i)(/rest/[^"'\\s<>]+|/api/[^"'\\s<>]+|/
 var emailLike = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
 
 func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
-	base, err := url.Parse(ep.URL)
-	if err != nil {
+	return c.RunSeeds(ctx, client, []engine.Endpoint{ep})
+}
+
+// RunSeeds crawls every supplied seed with a single shared queue and
+// visited set. The base URL and any wordlist-derived seeds are all
+// enqueued at depth 0 and crawled equally — links extracted from any
+// page are globally enqueued, so crawling is not restricted to a
+// single branch under the seed that introduced them.
+func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds []engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
+	if len(seeds) == 0 {
+		return nil, nil, nil
+	}
+	base, err := url.Parse(seeds[0].URL)
+	if err != nil || base == nil {
 		return nil, nil, nil
 	}
 
@@ -127,11 +139,31 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		depth int
 	}
 	seenPages := map[string]struct{}{}
-	startURL := ep.URL
-	if n := normalizeURL(base); n != "" {
-		startURL = n
+	queue := make([]queueItem, 0, len(seeds))
+	enqueued := map[string]struct{}{}
+	enqueue := func(raw string, depth int) {
+		if raw == "" {
+			return
+		}
+		if _, ok := enqueued[raw]; ok {
+			return
+		}
+		enqueued[raw] = struct{}{}
+		queue = append(queue, queueItem{u: raw, depth: depth})
 	}
-	queue := []queueItem{{u: startURL, depth: 0}}
+	for _, s := range seeds {
+		u, err := url.Parse(s.URL)
+		if err != nil || u == nil {
+			continue
+		}
+		if !sameHost(base, u) {
+			continue
+		}
+		enqueue(normalizeURL(u), 0)
+	}
+	if len(queue) == 0 {
+		return nil, nil, nil
+	}
 	pagesVisited := 0
 	maxDepth := c.MaxDepth
 	if maxDepth <= 0 {
@@ -205,7 +237,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			// only when they stay on the same host. src attributes
 			// point at assets/scripts, not navigation targets.
 			if isHref && item.depth < maxDepth && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
-				queue = append(queue, queueItem{u: normalizeURL(resolved), depth: item.depth + 1})
+				enqueue(normalizeURL(resolved), item.depth+1)
 			}
 		}
 
@@ -236,7 +268,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			}
 			addEndpoint(resolved)
 			if item.depth < maxDepth && strings.EqualFold(method, "get") && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
-				queue = append(queue, queueItem{u: normalizeURL(resolved), depth: item.depth + 1})
+				enqueue(normalizeURL(resolved), item.depth+1)
 			}
 		}
 
@@ -268,7 +300,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 	}
 
 	// Probe common SPA/API seeds.
-	seeds := []string{
+	apiSeeds := []string{
 		"/robots.txt",
 		"/sitemap.xml",
 		"/api",
@@ -282,7 +314,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 		"/swagger.json",
 		"/openapi.json",
 	}
-	for _, p := range seeds {
+	for _, p := range apiSeeds {
 		rel, err := url.Parse(p)
 		if err != nil {
 			continue
@@ -311,7 +343,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			VulnerabilityID: "C-001",
 			Severity:        "INFO",
 			Description:     fmt.Sprintf("Crawl extracted additional endpoints (pages=%d depth=%d)", pagesVisited, maxDepth),
-			Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
+			Request:         types.ScanRequest{URL: seeds[0].URL, Method: http.MethodGet},
 			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "seed-extraction"},
 		})
 	}
@@ -335,7 +367,7 @@ func (c *CrawlSeeds) Run(ctx context.Context, client *httpx.Client, ep engine.En
 			VulnerabilityID: "C-003",
 			Severity:        "INFO",
 			Description:     fmt.Sprintf("Harvested %d email address%s from crawled content", len(addrs), pluralS(len(addrs))),
-			Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
+			Request:         types.ScanRequest{URL: seeds[0].URL, Method: http.MethodGet},
 			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "regex-scrape"},
 			Evidence:        evidence,
 		})

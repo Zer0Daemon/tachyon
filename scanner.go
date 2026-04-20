@@ -202,13 +202,19 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 store.Add(ep.URL)
         }
 
-        phase1bCrawl, _ := eng.RunPhase(ctx, crawlChecks, crawlSeeds)
-        results.Findings = append(results.Findings, phase1bCrawl.Findings...)
-        for _, ep := range phase1bCrawl.Discovered {
-                if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
-                        continue
+        // Run the crawler once with all seeds sharing a queue + visited
+        // set, so the base URL and wordlist hits are crawled equally and
+        // links extracted on any page feed a global queue — instead of
+        // one isolated BFS per seed that only explores its own subtree.
+        if len(crawlChecks) > 0 {
+                crawlFindings, crawlDiscovered, _ := crawler.RunSeeds(ctx, client, crawlSeeds)
+                results.Findings = append(results.Findings, crawlFindings...)
+                for _, ep := range crawlDiscovered {
+                        if scopePolicy != nil && !scopePolicy.Allowed(ep.URL) {
+                                continue
+                        }
+                        store.Add(ep.URL)
                 }
-                store.Add(ep.URL)
         }
         for _, extra := range buildCompatSeedEndpoints(cfg) {
                 if scopePolicy != nil && !scopePolicy.Allowed(extra) {
