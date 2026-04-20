@@ -118,19 +118,23 @@ func (c *CmdInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 		return nil, nil, nil
 	}
 
-	params := attackParams(base)
+	params := ExtractParams(base)
+	names := make([]string, 0, len(params))
+	for _, p := range params {
+		names = append(names, p.Name)
+	}
 
 	// Fire OOB probes first. These are fire-and-forget — the scanner's
 	// interaction collector correlates any callbacks into OOB-001
 	// findings asynchronously, independent of the timing loop below.
-	c.fireOOB(ctx, client, base, params)
+	c.fireOOB(ctx, client, base, names)
 
 	baseline := c.measureBaseline(ctx, client, ep.URL)
 	if baseline.count < 2 {
 		return nil, nil, nil
 	}
 
-	for _, param := range params {
+	for _, p := range params {
 		for _, osKind := range []string{"posix", "windows"} {
 			sleepCmd := fmt.Sprintf(sleepForms[osKind], c.SleepSeconds)
 			for _, tmpl := range cmdPayloadTemplates {
@@ -138,7 +142,7 @@ func (c *CmdInjection) Run(ctx context.Context, client *httpx.Client, ep engine.
 					return nil, nil, nil
 				}
 				payload := fmt.Sprintf(tmpl.template, sleepCmd)
-				if f := c.probe(ctx, client, base, param, tmpl.name, osKind, payload, baseline); f != nil {
+				if f := c.probe(ctx, client, base, p, tmpl.name, osKind, payload, baseline); f != nil {
 					return []types.Finding{*f}, nil, nil
 				}
 				if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < need {
@@ -216,12 +220,13 @@ func (c *CmdInjection) probe(
 	ctx context.Context,
 	client *httpx.Client,
 	base *url.URL,
-	param, payloadName, osKind, payload string,
+	p Param, payloadName, osKind, payload string,
 	baseline cmdSample,
 ) *types.Finding {
+	param := p.Name
 	u := *base
 	q := u.Query()
-	q.Set(param, payload)
+	q.Set(p.Name, payload)
 	q.Set("_tachyon", randomHex(6))
 	u.RawQuery = q.Encode()
 	target := u.String()

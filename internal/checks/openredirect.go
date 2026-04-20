@@ -115,11 +115,11 @@ func (o *OpenRedirect) Run(ctx context.Context, client *httpx.Client, ep engine.
 		return nil, nil, nil
 	}
 
-	all := attackParams(base)
-	params := make([]string, 0, len(all))
-	var trailing []string
+	all := ExtractParams(base)
+	params := make([]Param, 0, len(all))
+	var trailing []Param
 	for _, p := range all {
-		if paramSuggestsRedirect(p) {
+		if paramSuggestsRedirect(p.Name) {
 			params = append(params, p)
 		} else {
 			trailing = append(trailing, p)
@@ -127,7 +127,7 @@ func (o *OpenRedirect) Run(ctx context.Context, client *httpx.Client, ep engine.
 	}
 	params = append(params, trailing...)
 
-	for _, param := range params {
+	for _, p := range params {
 		for _, payload := range redirectPayloads {
 			if ctx.Err() != nil {
 				return nil, nil, nil
@@ -135,7 +135,7 @@ func (o *OpenRedirect) Run(ctx context.Context, client *httpx.Client, ep engine.
 
 			u := *base
 			q := u.Query()
-			q.Set(param, payload)
+			q.Set(p.Name, payload)
 			q.Set("_tachyon", randomHex(6))
 			u.RawQuery = q.Encode()
 
@@ -145,7 +145,7 @@ func (o *OpenRedirect) Run(ctx context.Context, client *httpx.Client, ep engine.
 			}
 
 			if where, how := detectRedirectToCanary(rsp); where != "" {
-				return []types.Finding{o.buildFinding(ep.URL, u.String(), param, payload, where, how, rsp)}, nil, nil
+				return []types.Finding{o.buildFinding(ep.URL, u.String(), p.Name, payload, where, how, rsp)}, nil, nil
 			}
 		}
 	}

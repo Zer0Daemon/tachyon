@@ -149,13 +149,13 @@ func (t *Traversal) Run(ctx context.Context, client *httpx.Client, ep engine.End
 	if err != nil {
 		return nil, nil, nil
 	}
-	all := attackParams(base)
+	all := ExtractParams(base)
 
 	// Reorder: path-hint params first.
-	params := make([]string, 0, len(all))
-	var trailing []string
+	params := make([]Param, 0, len(all))
+	var trailing []Param
 	for _, p := range all {
-		if paramSuggestsPath(p) {
+		if paramSuggestsPath(p.Name) {
 			params = append(params, p)
 		} else {
 			trailing = append(trailing, p)
@@ -167,7 +167,7 @@ func (t *Traversal) Run(ctx context.Context, client *httpx.Client, ep engine.End
 	// record response size so we can note unusual-size hits.)
 	baseRsp, _ := client.Get(ctx, ep.URL)
 
-	for _, param := range params {
+	for _, p := range params {
 		for _, pc := range traversalPayloads {
 			if ctx.Err() != nil {
 				return nil, nil, nil
@@ -175,7 +175,7 @@ func (t *Traversal) Run(ctx context.Context, client *httpx.Client, ep engine.End
 
 			u := *base
 			q := u.Query()
-			q.Set(param, pc.payload)
+			q.Set(p.Name, pc.payload)
 			q.Set("_tachyon", randomHex(6))
 			u.RawQuery = q.Encode()
 
@@ -194,7 +194,7 @@ func (t *Traversal) Run(ctx context.Context, client *httpx.Client, ep engine.End
 				continue
 			}
 
-			return []types.Finding{t.buildFinding(ep.URL, u.String(), param, pc, rsp, body)}, nil, nil
+			return []types.Finding{t.buildFinding(ep.URL, u.String(), p.Name, pc, rsp, body)}, nil, nil
 		}
 	}
 	return nil, nil, nil

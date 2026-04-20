@@ -113,7 +113,7 @@ func (b *BlindSQLi) Run(ctx context.Context, client *httpx.Client, ep engine.End
 		return nil, nil, nil
 	}
 
-	params := attackParams(base)
+	params := ExtractParams(base)
 	if len(params) == 0 {
 		return nil, nil, nil
 	}
@@ -132,9 +132,9 @@ func (b *BlindSQLi) Run(ctx context.Context, client *httpx.Client, ep engine.End
 	tolerance := 1500 * time.Millisecond
 	threshold := baseline + sleepDur - tolerance
 
-	for _, param := range params {
+	for _, p := range params {
 		for _, payload := range b.sleepPayloads() {
-			if f := b.tryTimingPayload(ctx, client, base, param, payload, baseline, threshold); f != nil {
+			if f := b.tryTimingPayload(ctx, client, base, p, payload, baseline, threshold); f != nil {
 				return []types.Finding{*f}, nil, nil
 			}
 			// Budget guard: check context each outer iteration.
@@ -175,18 +175,18 @@ func (b *BlindSQLi) tryTimingPayload(
 	ctx context.Context,
 	client *httpx.Client,
 	base *url.URL,
-	param, payload string,
+	p Param, payload string,
 	baseline, threshold time.Duration,
 ) *types.Finding {
 	// Trial 1 — quick filter.
-	rtt1, rsp1, ok := b.timeOneRequest(ctx, client, base, param, payload)
+	rtt1, rsp1, ok := b.timeOneRequest(ctx, client, base, p, payload)
 	if !ok || rtt1 < threshold {
 		return nil
 	}
 
 	// Trials 2 and 3 — confirmation.
-	rtt2, _, ok2 := b.timeOneRequest(ctx, client, base, param, payload)
-	rtt3, _, ok3 := b.timeOneRequest(ctx, client, base, param, payload)
+	rtt2, _, ok2 := b.timeOneRequest(ctx, client, base, p, payload)
+	rtt3, _, ok3 := b.timeOneRequest(ctx, client, base, p, payload)
 	if !ok2 || !ok3 {
 		return nil
 	}
@@ -201,7 +201,7 @@ func (b *BlindSQLi) tryTimingPayload(
 		if !sameDialect(payload, ctrl) {
 			continue
 		}
-		ctrlRTT, _, ok := b.timeOneRequest(ctx, client, base, param, ctrl)
+		ctrlRTT, _, ok := b.timeOneRequest(ctx, client, base, p, ctrl)
 		if ok && ctrlRTT > baseline+1500*time.Millisecond {
 			// Control was also slow — not a clean time-based SQLi signal.
 			return nil
@@ -211,7 +211,7 @@ func (b *BlindSQLi) tryTimingPayload(
 
 	u := *base
 	q := u.Query()
-	q.Set(param, payload)
+	q.Set(p.Name, payload)
 	q.Set("_tachyon", randomHex(6))
 	u.RawQuery = q.Encode()
 
@@ -223,7 +223,7 @@ func (b *BlindSQLi) tryTimingPayload(
 	return &types.Finding{
 		VulnerabilityID: "S-002",
 		Severity:        "CRITICAL",
-		Description:     fmt.Sprintf("Blind SQLi (time-based) at %s (Param: %s)", base.String(), param),
+		Description:     fmt.Sprintf("Blind SQLi (time-based) at %s (Param: %s)", base.String(), p.Name),
 		Remediation:     "Use parameterised queries/prepared statements. Never concatenate user input into SQL.",
 		Request:         types.ScanRequest{URL: u.String(), Method: http.MethodGet},
 		Verification: types.Verification{
@@ -236,7 +236,7 @@ func (b *BlindSQLi) tryTimingPayload(
 			Snippet: snippet,
 			Notes: fmt.Sprintf(
 				"param=%s baseline=%s threshold=%s rtt1=%s rtt2=%s rtt3=%s median=%s",
-				param, baseline, threshold, rtt1, rtt2, rtt3, med,
+				p.Name, baseline, threshold, rtt1, rtt2, rtt3, med,
 			),
 		}},
 	}
@@ -248,11 +248,11 @@ func (b *BlindSQLi) timeOneRequest(
 	ctx context.Context,
 	client *httpx.Client,
 	base *url.URL,
-	param, payload string,
+	p Param, payload string,
 ) (time.Duration, *httpx.Response, bool) {
 	u := *base
 	q := u.Query()
-	q.Set(param, payload)
+	q.Set(p.Name, payload)
 	q.Set("_tachyon", randomHex(6))
 	u.RawQuery = q.Encode()
 

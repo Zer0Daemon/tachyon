@@ -89,13 +89,17 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 	if err != nil {
 		return nil, nil, nil
 	}
-	params := attackParams(base)
+	params := ExtractParams(base)
+	names := make([]string, 0, len(params))
+	for _, p := range params {
+		names = append(names, p.Name)
+	}
 
 	// Fire OOB probes first. Template engines that expose `os`/`system`
 	// helpers (Jinja2 via attr chains, FreeMarker ObjectConstructor, ERB
 	// backticks) will resolve these to shell execution, triggering a
 	// callback even when arithmetic output is swallowed.
-	s.fireOOB(ctx, client, base, params)
+	s.fireOOB(ctx, client, base, names)
 
 	// Baseline: so we can detect cases where the expected string (e.g. "49")
 	// already appears in the page and would otherwise FP.
@@ -105,7 +109,7 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 		baseBody = string(baseRsp.Body)
 	}
 
-	for _, param := range params {
+	for _, p := range params {
 		for _, probe := range sstiProbes {
 			if ctx.Err() != nil {
 				return nil, nil, nil
@@ -113,7 +117,7 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 
 			u := *base
 			q := u.Query()
-			q.Set(param, probe.payload)
+			q.Set(p.Name, probe.payload)
 			q.Set("_tachyon", randomHex(6))
 			u.RawQuery = q.Encode()
 
@@ -137,12 +141,12 @@ func (s *SSTI) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint
 				// Look harder: demand the expected sit where the payload was.
 				// If the surrounding context looks like our injection location,
 				// keep going; otherwise skip this probe.
-				if !expectedNearInjectionPoint(body, probe.expected, param) {
+				if !expectedNearInjectionPoint(body, probe.expected, p.Name) {
 					continue
 				}
 			}
 
-			return []types.Finding{s.buildFinding(ep.URL, u.String(), param, probe, rsp, body)}, nil, nil
+			return []types.Finding{s.buildFinding(ep.URL, u.String(), p.Name, probe, rsp, body)}, nil, nil
 		}
 	}
 	return nil, nil, nil
