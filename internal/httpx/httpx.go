@@ -62,6 +62,20 @@ type Options struct {
 	// OOB injection — checks then run without callbacks, which is
 	// the default.
 	OOB oob.Provider
+
+	// Retries is the number of additional attempts made for a failed
+	// idempotent request (GET/HEAD/OPTIONS). 0 disables retry; the
+	// scanner default is 2.
+	Retries int
+
+	// RetryDelay is the base delay for exponential backoff between
+	// retries. Actual wait is `base * 2^attempt` with ±25% jitter.
+	// Defaults to 500ms when zero.
+	RetryDelay time.Duration
+
+	// Debug toggles retry-log output via the standard `log` package.
+	// When false, retries are silent.
+	Debug bool
 }
 
 type Client struct {
@@ -75,6 +89,10 @@ type Client struct {
 	reloginEvery int64
 	reqCounter   atomic.Uint64
 	oobProvider  oob.Provider
+
+	retries    int
+	retryDelay time.Duration
+	debug      bool
 }
 
 // OOB returns the configured Out-of-Band provider, or nil if none
@@ -162,12 +180,24 @@ func New(opts Options) (*Client, error) {
 		}
 	}
 
+	retryDelay := opts.RetryDelay
+	if retryDelay <= 0 {
+		retryDelay = 500 * time.Millisecond
+	}
+	retries := opts.Retries
+	if retries < 0 {
+		retries = 0
+	}
+
 	c := &Client{
 		httpClient:  client,
 		maxBody:     opts.MaxBodyBytes,
 		userAgent:   opts.UserAgent,
 		headers:     opts.Headers,
 		oobProvider: opts.OOB,
+		retries:     retries,
+		retryDelay:  retryDelay,
+		debug:       opts.Debug,
 	}
 	if c.userAgent == "" {
 		c.userAgent = "TachyonScanner/1.0"
@@ -259,7 +289,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 		observedGen = c.reauth.gen.Load()
 	}
 
-	rsp, err := c.sendOnce(ctx, req)
+	rsp, err := c.sendWithRetry(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +309,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		rsp, err = c.sendOnce(ctx, retry)
+		rsp, err = c.sendWithRetry(ctx, retry)
 		if err != nil {
 			return nil, err
 		}

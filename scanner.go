@@ -80,6 +80,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 Login:           buildLoginConfig(cfg),
                 ReloginEvery:    cfg.ReloginEvery,
                 OOB:             oobProvider,
+                Retries:         cfg.Retries,
+                RetryDelay:      cfg.RetryDelay,
+                Debug:           cfg.Verbose,
         })
         if err != nil {
                 return err

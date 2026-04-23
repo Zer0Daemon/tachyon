@@ -133,6 +133,15 @@ type RuntimeConfig struct {
 	OOB        bool
 	OOBDomain  string
 	OOBGrace   time.Duration
+
+	// Retries is the number of additional attempts the HTTP client
+	// makes when an idempotent request hits a transient failure
+	// (5xx, 429, connection reset, timeout). 0 disables retry.
+	Retries int
+
+	// RetryDelay is the base delay for exponential backoff between
+	// retries; actual wait is `base * 2^attempt ± 25% jitter`.
+	RetryDelay time.Duration
 }
 
 type stringList []string
@@ -153,6 +162,8 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		Port:         80,
 		Plugins:      "ALL",
 		AskMode:      "yes",
+		Retries:      2,
+		RetryDelay:   500 * time.Millisecond,
 	}
 
 	fs := flag.NewFlagSet("tachyon", flag.ContinueOnError)
@@ -211,6 +222,13 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.StringVar(&cfg.LoginUserField, "login-user-field", "username", "")
 	fs.StringVar(&cfg.LoginPassField, "login-pass-field", "password", "")
 	fs.Int64Var(&cfg.ReloginEvery, "relogin-every", 0, "")
+
+	// Transient-failure retry policy. Default 2 retries (3 attempts
+	// total) with 500ms base delay and ±25% jitter; only GET/HEAD/
+	// OPTIONS are retried.
+	var retryDelayRaw string
+	fs.IntVar(&cfg.Retries, "retries", cfg.Retries, "")
+	fs.StringVar(&retryDelayRaw, "retry-delay", "", "")
 
 	// Legacy compatibility aliases/options
 	fs.BoolVar(&cfg.ShowHelp, "Help", false, "")
@@ -318,6 +336,19 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		}
 		cfg.Timeout = md
 		cfg.MaxTimeRaw = maxtimeRaw
+	}
+
+	// Retry-delay parsing. Leaving the flag unset keeps the
+	// struct default (500ms from the cfg initializer).
+	if strings.TrimSpace(retryDelayRaw) != "" {
+		rd, err := parseDurationCompat(retryDelayRaw)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid retry-delay: %w", err)
+		}
+		cfg.RetryDelay = rd
+	}
+	if cfg.Retries < 0 {
+		cfg.Retries = 0
 	}
 
 	// OOB grace period parsing.
