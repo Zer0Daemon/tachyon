@@ -72,6 +72,9 @@ type RuntimeConfig struct {
 	Platform        string
 	Mutate          string
 	MutateOptions   string
+	// MutateLevel selects mutation breadth when --mutate is on.
+	// One of "low", "normal", "high". Empty → "normal".
+	MutateLevel string
 	NoCheck         bool
 	NoInteractive   bool
 	NoLookup        bool
@@ -244,6 +247,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.StringVar(&maxtimeRaw, "maxtime", "", "")
 	fs.StringVar(&cfg.Mutate, "mutate", "", "")
 	fs.StringVar(&cfg.MutateOptions, "mutate-options", "", "")
+	fs.StringVar(&cfg.MutateLevel, "mutate-level", "", "")
 	fs.BoolVar(&cfg.NoCheck, "nocheck", false, "")
 	fs.BoolVar(&cfg.NoCookies, "nocookies", false, "")
 	fs.BoolVar(&cfg.NoInteractive, "nointeractive", false, "")
@@ -434,6 +438,20 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	}
 	if noEmailFlag {
 		cfg.EmailHarvest = false
+	}
+
+	// Normalize --mutate / --mutate-level. --mutate is a string for
+	// legacy-compat, but the new parameter mutation engine only cares
+	// whether it's enabled and at what breadth. If --mutate=low|normal|
+	// high (or --mutate-level is set) we pull the level out; any other
+	// non-empty value means "on, normal breadth".
+	cfg.Mutate = strings.ToLower(strings.TrimSpace(cfg.Mutate))
+	cfg.MutateLevel = strings.ToLower(strings.TrimSpace(cfg.MutateLevel))
+	if cfg.MutateLevel == "" {
+		switch cfg.Mutate {
+		case "low", "normal", "high":
+			cfg.MutateLevel = cfg.Mutate
+		}
 	}
 
 	// Resolve crawl level. Explicit --crawlN wins over --crawl-level;
@@ -637,6 +655,18 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		applyProfileDefaults(cfg) // re-dispatch
 		return
 	}
+}
+
+// MutateEnabled reports whether the parameter mutation engine should
+// run. Any non-empty --mutate value other than the explicit disable
+// tokens ("off", "0", "false", "no") counts as enabled.
+func (c RuntimeConfig) MutateEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(c.Mutate))
+	switch v {
+	case "", "off", "0", "false", "no", "disable", "disabled":
+		return false
+	}
+	return true
 }
 
 // ProfileDescription returns a one-line human-readable summary of

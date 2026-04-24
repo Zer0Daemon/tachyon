@@ -19,6 +19,7 @@ import (
         "github.com/Zer0Daemon/tachyon/internal/config"
         "github.com/Zer0Daemon/tachyon/internal/engine"
         "github.com/Zer0Daemon/tachyon/internal/httpx"
+        "github.com/Zer0Daemon/tachyon/internal/mutate"
         "github.com/Zer0Daemon/tachyon/internal/oob"
         "github.com/Zer0Daemon/tachyon/internal/report"
         "github.com/Zer0Daemon/tachyon/internal/scope"
@@ -307,6 +308,32 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 log.Printf("Phase 2 scope: %d endpoint%s found, %d attack-surface endpoint%s checked\n", len(discovered), plural(len(discovered)), len(attackTargets), plural(len(attackTargets)))
         }
 
+        // Parameter mutation engine (off by default; --mutate enables).
+        // Generates toggled/numeric/seeded URL variants per attack-surface
+        // endpoint so existing checks exercise broader parameter
+        // combinations without any detection-logic changes. Capped at
+        // +50% over the attack surface to keep the request budget sane.
+        mutatedURLs := map[string]struct{}{}
+        if cfg.MutateEnabled() {
+                mopts := mutate.Options{
+                        Level:    mutate.ParseLevel(cfg.MutateLevel),
+                        GlobalCap: (len(attackTargets) + 1) / 2,
+                }
+                if scopePolicy != nil {
+                        mopts.ScopeAllowed = scopePolicy.Allowed
+                }
+                before := len(attackTargets)
+                var expanded []engine.Endpoint
+                expanded, mutatedURLs = mutate.MutateEndpoints(attackTargets, mopts)
+                attackTargets = expanded
+                if cfg.Verbose {
+                        log.Printf("Mutate: level=%s added %d endpoint%s (%d → %d)",
+                                mutateLevelName(mopts.Level),
+                                len(mutatedURLs), plural(len(mutatedURLs)),
+                                before, len(attackTargets))
+                }
+        }
+
         // Replace the static startup estimate with a workload-aware one now
         // that Phase 1 has resolved the attack surface. Budget = Phase 1
         // elapsed + Phase 2 projected, clipped to the timeout and the
@@ -318,6 +345,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 len(vulnChecks), plural(len(vulnChecks)))
 
         phase2, _ := eng.RunPhase(ctx, vulnChecks, attackTargets)
+        if len(mutatedURLs) > 0 {
+                tagMutationFindings(phase2.Findings, mutatedURLs)
+        }
         results.Findings = append(results.Findings, phase2.Findings...)
 
         if cfg.Searchsploit {
@@ -753,27 +783,25 @@ func printHeaderField(w io.Writer, st termStyle, label, value string) {
 func printDiscoveredPaths(w io.Writer, st termStyle, findings []types.Finding) {
         seen := map[string]struct{}{}
         var urls []string
+        add := func(u string) {
+                u = strings.TrimSpace(u)
+                if u == "" {
+                        return
+                }
+                if _, ok := seen[u]; ok {
+                        return
+                }
+                seen[u] = struct{}{}
+                urls = append(urls, u)
+        }
         for _, f := range findings {
                 if !isDiscoveryFindingID(f.VulnerabilityID) {
                         continue
                 }
-                u := strings.TrimSpace(f.Request.URL)
-                if u == "" {
-                        for _, ev := range f.Evidence {
-                                if strings.TrimSpace(ev.URL) != "" {
-                                        u = strings.TrimSpace(ev.URL)
-                                        break
-                                }
-                        }
+                add(f.Request.URL)
+                for _, ev := range f.Evidence {
+                        add(ev.URL)
                 }
-                if u == "" {
-                        continue
-                }
-                if _, ok := seen[u]; ok {
-                        continue
-                }
-                seen[u] = struct{}{}
-                urls = append(urls, u)
         }
         if len(urls) == 0 {
                 return
@@ -782,13 +810,7 @@ func printDiscoveredPaths(w io.Writer, st termStyle, findings []types.Finding) {
 
         fmt.Fprintln(w)
         printSectionTitle(w, st, fmt.Sprintf("DISCOVERED PATHS (%d)", len(urls)))
-        const cap = 40
-        for i, u := range urls {
-                if i >= cap {
-                        fmt.Fprintf(w, "  %s… %d more hidden (full list under DISCOVERY & RECON)%s\n",
-                                st.dim, len(urls)-cap, st.reset)
-                        break
-                }
+        for _, u := range urls {
                 fmt.Fprintf(w, "  %s↳%s %s\n", st.dim, st.reset, u)
         }
 }
@@ -822,12 +844,7 @@ func printHarvestedEmails(w io.Writer, st termStyle, findings []types.Finding) {
 
         fmt.Fprintln(w)
         printSectionTitle(w, st, fmt.Sprintf("HARVESTED EMAILS (%d)", len(emails)))
-        const cap = 40
-        for i, e := range emails {
-                if i >= cap {
-                        fmt.Fprintf(w, "  %s… %d more hidden%s\n", st.dim, len(emails)-cap, st.reset)
-                        break
-                }
+        for _, e := range emails {
                 fmt.Fprintf(w, "  %s✉%s %s\n", st.dim, st.reset, e)
         }
 }
@@ -896,25 +913,21 @@ func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Findi
         name := fallback(extractShortName(head.Description), id)
 
         // Group title: ● CRITICAL  S-001   SQL Injection                  2 instances
-        fmt.Fprintf(w, "\n  %s%s%-8s%s  %s%-6s%s  %-40s  %s%d instance%s%s\n",
+        fmt.Fprintf(w, "\n  %s%s%-8s%s  %s%-6s%s  %s  %s%d instance%s%s\n",
                 col, sym, sev, reset,
                 st.bold, id, st.reset,
-                truncate(name, 40),
+                name,
                 st.dim, len(items), plural(len(items)), st.reset,
         )
 
         if strings.TrimSpace(head.Description) != "" && head.Description != name {
-                fmt.Fprintf(w, "    %s%s%s\n", st.dim, truncate(cleanLine(head.Description), 90), st.reset)
+                fmt.Fprintf(w, "    %s%s%s\n", st.dim, cleanLine(head.Description), st.reset)
         }
         if strings.TrimSpace(head.Remediation) != "" {
-                fmt.Fprintf(w, "    %sFix:%s %s\n", st.dim, st.reset, truncate(cleanLine(head.Remediation), 90))
+                fmt.Fprintf(w, "    %sFix:%s %s\n", st.dim, st.reset, cleanLine(head.Remediation))
         }
 
         for idx, f := range items {
-                if idx >= 5 {
-                        fmt.Fprintf(w, "    %s… %d more instance%s hidden%s\n", st.dim, len(items)-idx, plural(len(items)-idx), st.reset)
-                        break
-                }
                 url := fallback(strings.TrimSpace(f.Request.URL), "unknown URL")
                 fmt.Fprintf(w, "    %s↳%s %s\n", st.dim, st.reset, url)
                 if v := verificationLine(st, f.Verification); v != "" {
@@ -926,7 +939,7 @@ func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Findi
                 // (avoid repeating identical reproduction lines). Hidden
                 // on chains and findings without a PoC.
                 if idx == 0 && f.Repro != nil && f.Repro.Curl != "" {
-                        fmt.Fprintf(w, "      %sPoC:%s %s\n", st.accent, st.reset, truncate(f.Repro.Curl, 110))
+                        fmt.Fprintf(w, "      %sPoC:%s %s\n", st.accent, st.reset, f.Repro.Curl)
                 }
         }
 
@@ -938,9 +951,6 @@ func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Findi
                                 refStrs = append(refStrs, ref.ID)
                         } else if ref.Source != "" {
                                 refStrs = append(refStrs, ref.Source)
-                        }
-                        if len(refStrs) >= 4 {
-                                break
                         }
                 }
                 if len(refStrs) > 0 {
@@ -968,27 +978,25 @@ func printEvidence(w io.Writer, st termStyle, evidence []types.Evidence) {
         if len(evidence) == 0 {
                 return
         }
-        printed := 0
         for _, ev := range evidence {
-                if printed >= 2 {
-                        break
-                }
                 if ev.StatusCode <= 0 && strings.TrimSpace(ev.URL) == "" &&
                         strings.TrimSpace(ev.Notes) == "" && strings.TrimSpace(ev.Snippet) == "" {
                         continue
                 }
-                printed++
                 label := evidenceLabel(ev)
                 head := fmt.Sprintf("%s└─ %s%s", st.dim, label, st.reset)
                 if ev.StatusCode > 0 {
                         head += fmt.Sprintf(" %sHTTP %d%s", st.accent, ev.StatusCode, st.reset)
                 }
                 fmt.Fprintf(w, "      %s\n", head)
+                if strings.TrimSpace(ev.URL) != "" {
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, strings.TrimSpace(ev.URL), st.reset)
+                }
                 if strings.TrimSpace(ev.Notes) != "" {
-                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, truncate(cleanLine(ev.Notes), 100), st.reset)
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, cleanLine(ev.Notes), st.reset)
                 }
                 if strings.TrimSpace(ev.Snippet) != "" && shouldPrintSnippet(ev) {
-                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, truncate(cleanLine(ev.Snippet), 100), st.reset)
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, cleanLine(ev.Snippet), st.reset)
                 }
         }
 }
@@ -1442,6 +1450,53 @@ func filterChecksByTuning(checksIn []engine.Check, tuning string) []engine.Check
                 return checksIn
         }
         return out
+}
+
+// mutateLevelName is a human-readable tag for verbose logs.
+func mutateLevelName(l mutate.Level) string {
+        switch l {
+        case mutate.LevelLow:
+                return "low"
+        case mutate.LevelHigh:
+                return "high"
+        default:
+                return "normal"
+        }
+}
+
+// tagMutationFindings annotates findings whose Request.URL (or first
+// evidence URL, if the check didn't populate Request.URL) originated
+// from a mutated endpoint. The tag is applied as a "source=mutation"
+// suffix on Verification.Method so it surfaces in both the terminal
+// output and the JSON/Markdown report without adding a new field.
+// Mutates the slice in place.
+func tagMutationFindings(findings []types.Finding, mutatedURLs map[string]struct{}) {
+        if len(mutatedURLs) == 0 {
+                return
+        }
+        for i := range findings {
+                url := strings.TrimSpace(findings[i].Request.URL)
+                if url == "" {
+                        for _, ev := range findings[i].Evidence {
+                                if strings.TrimSpace(ev.URL) != "" {
+                                        url = strings.TrimSpace(ev.URL)
+                                        break
+                                }
+                        }
+                }
+                if url == "" {
+                        continue
+                }
+                if _, ok := mutatedURLs[url]; !ok {
+                        continue
+                }
+                m := strings.TrimSpace(findings[i].Verification.Method)
+                if m == "" {
+                        findings[i].Verification.Method = "source=mutation"
+                } else if !strings.Contains(m, "source=mutation") {
+                        findings[i].Verification.Method = m + " · source=mutation"
+                }
+        }
 }
 
 func buildCompatSeedEndpoints(cfg config.RuntimeConfig) []string {

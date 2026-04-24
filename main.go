@@ -264,6 +264,18 @@ Detection Extensions:
   --discovery-db <paths>   Alias for --wordlist (kept for back-compat).
   --searchsploit           Enrich findings with local searchsploit (enabled by default)
   --no-searchsploit        Disable searchsploit enrichment for this run
+  --mutate <level>         Enable the parameter mutation engine. Generates
+                           toggled / numeric / seeded URL variants per
+                           attack-surface endpoint so existing checks
+                           exercise broader parameter combinations (no new
+                           detection logic). Accepted values: on, low,
+                           normal, high. Default: off. Capped at +50%% over
+                           the attack surface to keep the request budget
+                           sane; honors --scope, --rps, --max-requests.
+                           Findings originating from mutated endpoints are
+                           tagged with "source=mutation" in Verification.
+  --mutate-level <level>   Explicit level (low|normal|high) when --mutate
+                           is passed as a bare "on" token.
   --email                  Force-enable the crawler's email harvester
                            (regex-scrapes HTML + JS bundles the crawler
                            already fetched; zero extra HTTP cost).

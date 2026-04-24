@@ -351,12 +351,17 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 	findings := make([]types.Finding, 0, 2)
 	if len(discovered) > 0 {
 		sort.Slice(discovered, func(i, j int) bool { return discovered[i].URL < discovered[j].URL })
+		evidence := make([]types.Evidence, 0, len(discovered))
+		for _, ep := range discovered {
+			evidence = append(evidence, types.Evidence{URL: ep.URL})
+		}
 		findings = append(findings, types.Finding{
 			VulnerabilityID: "C-001",
 			Severity:        "INFO",
-			Description:     fmt.Sprintf("Crawl extracted additional endpoints (pages=%d depth=%d)", pagesVisited, maxDepth),
+			Description:     fmt.Sprintf("Crawl extracted %d endpoint%s (pages=%d depth=%d)", len(discovered), pluralS(len(discovered)), pagesVisited, maxDepth),
 			Request:         types.ScanRequest{URL: seeds[0].URL, Method: http.MethodGet},
 			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "seed-extraction"},
+			Evidence:        evidence,
 		})
 	}
 
