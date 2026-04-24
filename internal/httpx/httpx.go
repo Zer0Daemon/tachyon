@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +91,16 @@ type Client struct {
 	reloginEvery int64
 	reqCounter   atomic.Uint64
 	oobProvider  oob.Provider
+
+	// dynHeaders carries auth-related default headers that can mutate
+	// mid-scan (bearer-token rotation, fresh JWT after re-login).
+	// Read under RLock, written under Lock. Deliberately separate from
+	// `headers` (which is immutable after construction) so the hot
+	// read path in Do() doesn't fight writers for the main header map.
+	dynMu      sync.RWMutex
+	dynHeaders map[string]string
+	jwtToken   string
+	jwtExp     int64
 
 	retries    int
 	retryDelay time.Duration
@@ -216,12 +228,118 @@ func New(opts Options) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		ra.afterLogin = c.absorbAuthResponse
 		c.reauth = ra
 		if opts.ReloginEvery > 0 {
 			c.reloginEvery = opts.ReloginEvery
 		}
 	}
 	return c, nil
+}
+
+// absorbAuthResponse is invoked by the reauthenticator after every
+// successful login. Looks for a JWT in the body + headers and, if
+// found, installs it as the default Authorization header so
+// subsequent requests carry the fresh token.
+func (c *Client) absorbAuthResponse(body []byte, header http.Header) {
+	tok := extractJWT(header, body)
+	if tok == "" {
+		return
+	}
+	c.installJWT(tok, "login response")
+}
+
+// observeResponseAuth scans an arbitrary response for a rotated JWT.
+// Mid-scan rotation is common for short-lived tokens; picking up the
+// new one keeps the session alive without forcing a re-login. Cheap
+// fast-path: if neither the body nor the headers contain the literal
+// "eyJ" or a Bearer prefix, we bail before touching the regex.
+func (c *Client) observeResponseAuth(header http.Header, body []byte) {
+	if header == nil {
+		return
+	}
+	hasHeaderHint := strings.HasPrefix(header.Get("Authorization"), "Bearer ")
+	hasCookieHint := false
+	for _, sc := range header.Values("Set-Cookie") {
+		if strings.Contains(sc, "eyJ") {
+			hasCookieHint = true
+			break
+		}
+	}
+	hasBodyHint := len(body) > 0 && strings.Contains(string(body[:min64(len(body), 4<<10)]), "eyJ")
+	if !hasHeaderHint && !hasCookieHint && !hasBodyHint {
+		return
+	}
+	tok := extractJWT(header, body)
+	if tok == "" {
+		return
+	}
+	if tok == c.currentJWT() {
+		return
+	}
+	c.installJWT(tok, "response rotation")
+}
+
+func (c *Client) currentJWT() string {
+	c.dynMu.RLock()
+	defer c.dynMu.RUnlock()
+	return c.jwtToken
+}
+
+func (c *Client) installJWT(tok, source string) {
+	c.dynMu.Lock()
+	if c.dynHeaders == nil {
+		c.dynHeaders = map[string]string{}
+	}
+	c.jwtToken = tok
+	c.jwtExp = jwtExp(tok)
+	c.dynHeaders["Authorization"] = "Bearer " + tok
+	exp := c.jwtExp
+	c.dynMu.Unlock()
+	if c.debug {
+		if exp > 0 {
+			log.Printf("auth: adopted JWT from %s (exp=%d)", source, exp)
+		} else {
+			log.Printf("auth: adopted JWT from %s (no exp claim)", source)
+		}
+	}
+}
+
+// copyDynamicHeaders returns a snapshot of the dynamic-headers map
+// so the caller can apply them to an outgoing request without
+// holding the mutex across I/O.
+func (c *Client) copyDynamicHeaders() map[string]string {
+	c.dynMu.RLock()
+	defer c.dynMu.RUnlock()
+	if len(c.dynHeaders) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.dynHeaders))
+	for k, v := range c.dynHeaders {
+		out[k] = v
+	}
+	return out
+}
+
+// jwtNeedsRefresh reports whether the stored JWT is within the
+// refresh window of its expiry. 30 seconds of buffer avoids a race
+// where we send a request with a token that expires between
+// serialisation and server-side validation.
+func (c *Client) jwtNeedsRefresh() bool {
+	c.dynMu.RLock()
+	exp := c.jwtExp
+	c.dynMu.RUnlock()
+	if exp <= 0 {
+		return false
+	}
+	return time.Now().Unix()+30 >= exp
+}
+
+func min64(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // Login performs the initial credential POST and seeds the cookie jar
@@ -264,8 +382,29 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 			req.Header.Set(k, v)
 		}
 	}
+	// Dynamic auth headers (bearer token from login or observed
+	// rotation) unconditionally overwrite — a freshly minted token
+	// must replace any stale Authorization the caller set.
+	for k, v := range c.copyDynamicHeaders() {
+		req.Header.Set(k, v)
+	}
 	if host := req.Header.Get("Host"); host != "" {
 		req.Host = host
+	}
+
+	// Proactive JWT refresh: if the stored bearer token is within
+	// its refresh window, re-login ahead of the next request so the
+	// server never sees an expired token. Still bounded to one
+	// login by ensureFresh.
+	if c.reauth != nil && c.jwtNeedsRefresh() {
+		if err := c.reauth.ensureFresh(ctx, c.reauth.gen.Load()); err != nil {
+			return nil, err
+		}
+		// Re-apply dynamic headers after refresh so this very
+		// request carries the new token.
+		for k, v := range c.copyDynamicHeaders() {
+			req.Header.Set(k, v)
+		}
 	}
 
 	// Proactive re-auth on the configured cadence. Runs before we
@@ -297,17 +436,32 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 	// Reactive re-auth: if the server signalled the session is dead
 	// and the request is safely replayable, refresh cookies and try
 	// once more. Non-replayable POSTs fall through with the original
-	// response — the caller (check) sees the 302/401 itself.
+	// response — the caller (check) sees the 302/401/403 itself.
+	// Single retry only: if the second attempt also comes back as
+	// "logged out" we return it as-is rather than looping.
 	if c.reauth != nil && c.reauth.isLoggedOut(rsp.raw) && isReplayable(req) {
 		_, _ = io.Copy(io.Discard, rsp.raw.Body)
 		rsp.raw.Body.Close()
 
 		if err := c.reauth.ensureFresh(ctx, observedGen); err != nil {
+			if c.debug {
+				log.Printf("auth: re-auth after session expiry failed: %v", err)
+			}
 			return nil, fmt.Errorf("session expired and re-auth failed: %w", err)
+		}
+		if c.debug {
+			log.Printf("auth: session expired (%d) — re-authed and retrying %s", rsp.raw.StatusCode, req.URL.String())
 		}
 		retry, err := cloneForReplay(req, ctx)
 		if err != nil {
 			return nil, err
+		}
+		// The retry must carry the post-login dynamic headers;
+		// cloneForReplay strips the stale Cookie header, but the
+		// Authorization header we set from the original request
+		// is now out of date.
+		for k, v := range c.copyDynamicHeaders() {
+			retry.Header.Set(k, v)
 		}
 		rsp, err = c.sendWithRetry(ctx, retry)
 		if err != nil {
@@ -317,6 +471,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (*Response, error) {
 
 	defer rsp.raw.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(rsp.raw.Body, c.maxBody))
+	// Scan the final response for a rotated bearer token so
+	// subsequent requests pick up the new value automatically.
+	if c.reauth != nil {
+		c.observeResponseAuth(rsp.raw.Header, body)
+	}
 	return &Response{
 		StatusCode: rsp.raw.StatusCode,
 		Header:     cloneHeader(rsp.raw.Header),

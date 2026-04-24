@@ -1157,13 +1157,22 @@ func buildLoginConfig(cfg config.RuntimeConfig) *httpx.LoginConfig {
         if strings.TrimSpace(cfg.LoginURL) == "" {
                 return nil
         }
-        return &httpx.LoginConfig{
+        lc := &httpx.LoginConfig{
                 URL:       strings.TrimSpace(cfg.LoginURL),
                 Username:  cfg.LoginUser,
                 Password:  cfg.LoginPass,
                 UserField: cfg.LoginUserField,
                 PassField: cfg.LoginPassField,
         }
+        switch {
+        case strings.TrimSpace(cfg.LoginJSON) != "":
+                lc.BodyType = "json"
+                lc.BodyTemplate = cfg.LoginJSON
+        case strings.TrimSpace(cfg.LoginData) != "":
+                lc.BodyType = "form"
+                lc.BodyTemplate = cfg.LoginData
+        }
+        return lc
 }
 
 func buildHeaderMap(cfg config.RuntimeConfig) map[string]string {

@@ -112,6 +112,25 @@ type RuntimeConfig struct {
 	LoginPassField string
 	ReloginEvery   int64
 
+	// LoginData is a raw form-encoded body used as the login POST
+	// payload. Placeholders {{user}} / {{pass}} are substituted
+	// with URL-encoded credentials before sending. When set, the
+	// default `UserField=... & PassField=...` body is skipped.
+	LoginData string
+
+	// LoginJSON is a raw JSON body used as the login POST payload.
+	// Placeholders {{user}} / {{pass}} are substituted with
+	// JSON-escaped credentials. Sent with Content-Type:
+	// application/json. Mutually exclusive with LoginData.
+	LoginJSON string
+
+	// AuthCookies accumulates --auth-cookie entries, each of the form
+	// "name=value". At config-finalization time they're concatenated
+	// with "; " and appended to the outbound Cookie header so
+	// existing cookie-seeding logic in httpx.New loads them into the
+	// jar.
+	AuthCookies []string
+
 	// CrawlLevel controls how aggressively the same-host crawler
 	// walks the target:
 	//   0  unset (falls back to profile default — normal=2, -A=4)
@@ -232,6 +251,14 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.StringVar(&cfg.LoginUserField, "login-user-field", "username", "")
 	fs.StringVar(&cfg.LoginPassField, "login-pass-field", "password", "")
 	fs.Int64Var(&cfg.ReloginEvery, "relogin-every", 0, "")
+	fs.StringVar(&cfg.LoginData, "login-data", "", "")
+	fs.StringVar(&cfg.LoginJSON, "login-json", "", "")
+
+	// --auth-cookie is a repeatable convenience flag for seeding the
+	// jar with specific "name=value" cookies without hand-crafting a
+	// full Cookie header.
+	var authCookies stringList
+	fs.Var(&authCookies, "auth-cookie", "")
 
 	// Transient-failure retry policy. Default 2 retries (3 attempts
 	// total) with 500ms base delay and ±25% jitter; only GET/HEAD/
@@ -534,6 +561,24 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		finalHeaders = append(finalHeaders, "Authorization: Bearer "+strings.TrimSpace(cfg.BearerToken))
 	}
 
+	// --auth-cookie entries: normalize each "name=value" fragment
+	// and fold them into a single Cookie header. httpx.New already
+	// knows how to split a Cookie header into jar entries, so
+	// dumping them here keeps the auth-cookie path identical to
+	// --cookie once the client is constructed.
+	cfg.AuthCookies = authCookies
+	if len(cfg.AuthCookies) > 0 {
+		var cookies []string
+		for _, raw := range cfg.AuthCookies {
+			if s := strings.TrimSpace(raw); s != "" {
+				cookies = append(cookies, s)
+			}
+		}
+		if len(cookies) > 0 {
+			finalHeaders = append(finalHeaders, "Cookie: "+strings.Join(cookies, "; "))
+		}
+	}
+
 	// Validate merged headers and normalize spacing.
 	validated := make([]string, 0, len(finalHeaders))
 	for _, raw := range finalHeaders {
@@ -548,14 +593,35 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		return cfg, errors.New("auth-required is set, but no authentication headers/cookies were configured")
 	}
 
-	// Login flag validation: the trio is all-or-nothing.
+	// Login flag validation. The classic form-login flow still
+	// needs user/pass, but --login-data / --login-json may embed
+	// credentials directly, in which case we accept --login-url
+	// alone. --login-data and --login-json are mutually exclusive.
 	loginURL := strings.TrimSpace(cfg.LoginURL)
 	loginUser := strings.TrimSpace(cfg.LoginUser)
 	loginPass := strings.TrimSpace(cfg.LoginPass)
-	anyLogin := loginURL != "" || loginUser != "" || loginPass != ""
-	allLogin := loginURL != "" && loginUser != "" && loginPass != ""
-	if anyLogin && !allLogin {
-		return cfg, errors.New("--login-url, --login-user, and --login-pass must be provided together")
+	loginData := strings.TrimSpace(cfg.LoginData)
+	loginJSON := strings.TrimSpace(cfg.LoginJSON)
+	if loginData != "" && loginJSON != "" {
+		return cfg, errors.New("--login-data and --login-json are mutually exclusive")
+	}
+	hasBodyTemplate := loginData != "" || loginJSON != ""
+	anyLogin := loginURL != "" || loginUser != "" || loginPass != "" || hasBodyTemplate
+	if anyLogin && loginURL == "" {
+		return cfg, errors.New("--login-url is required when any other --login-* flag is set")
+	}
+	if hasBodyTemplate {
+		// When a raw template is supplied, user/pass are optional
+		// (creds can be embedded). But if either is set, both
+		// must be — else the placeholder substitution would be
+		// asymmetric.
+		if (loginUser != "") != (loginPass != "") {
+			return cfg, errors.New("--login-user and --login-pass must be provided together")
+		}
+	} else if loginURL != "" {
+		if loginUser == "" || loginPass == "" {
+			return cfg, errors.New("--login-url requires --login-user and --login-pass (or --login-data / --login-json)")
+		}
 	}
 	if cfg.ReloginEvery < 0 {
 		return cfg, fmt.Errorf("invalid --relogin-every %d (must be >= 0)", cfg.ReloginEvery)

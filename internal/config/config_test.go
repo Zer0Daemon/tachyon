@@ -228,6 +228,95 @@ func TestParseArgs_InvalidHeader(t *testing.T) {
 	}
 }
 
+func TestParseArgs_LoginJSONBody(t *testing.T) {
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--login-url", "http://example.com/auth",
+		"--login-user", "alice",
+		"--login-pass", "s3cret",
+		"--login-json", `{"email":"{{user}}","password":"{{pass}}"}`,
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if cfg.LoginJSON == "" {
+		t.Fatalf("LoginJSON should be captured")
+	}
+	if cfg.LoginData != "" {
+		t.Fatalf("LoginData should be empty")
+	}
+}
+
+func TestParseArgs_LoginDataBody(t *testing.T) {
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--login-url", "http://example.com/auth",
+		"--login-user", "alice",
+		"--login-pass", "s3cret",
+		"--login-data", "u={{user}}&p={{pass}}",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if cfg.LoginData == "" {
+		t.Fatalf("LoginData should be captured")
+	}
+}
+
+func TestParseArgs_LoginDataAndJSONMutuallyExclusive(t *testing.T) {
+	_, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--login-url", "http://example.com/auth",
+		"--login-user", "alice",
+		"--login-pass", "s3cret",
+		"--login-data", "u={{user}}",
+		"--login-json", `{}`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected mutually-exclusive error, got: %v", err)
+	}
+}
+
+func TestParseArgs_LoginTemplateWithoutCreds(t *testing.T) {
+	// Templates may embed creds, so creds are optional when a
+	// template is supplied.
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--login-url", "http://example.com/auth",
+		"--login-json", `{"token":"baked-in"}`,
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if cfg.LoginJSON == "" {
+		t.Fatalf("LoginJSON should be captured")
+	}
+}
+
+func TestParseArgs_AuthCookieFoldsIntoHeaders(t *testing.T) {
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"--auth-cookie", "session=abc",
+		"--auth-cookie", "xsrf=def",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	var got string
+	for _, h := range cfg.AddHeaders {
+		if strings.HasPrefix(strings.ToLower(h), "cookie:") {
+			got = h
+			break
+		}
+	}
+	if got == "" {
+		t.Fatalf("expected a Cookie header, have: %v", cfg.AddHeaders)
+	}
+	if !strings.Contains(got, "session=abc") || !strings.Contains(got, "xsrf=def") {
+		t.Fatalf("cookie header missing entries: %q", got)
+	}
+}
+
 func TestParseArgs_HeadlessFlag(t *testing.T) {
 	cfg, err := ParseArgs([]string{"--target", "http://example.com"})
 	if err != nil {
