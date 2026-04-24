@@ -167,19 +167,16 @@ var refsByID = map[string]Info{
 			"legacy interfaces worth further investigation.",
 	},
 	"H-001": {
-		Impact: "Server response headers disclose software version or framework " +
-			"information. Not a vulnerability in itself; reduces attacker " +
-			"reconnaissance cost.",
-		References: []types.Reference{
-			{Source: "cwe", ID: "CWE-200", URL: "https://cwe.mitre.org/data/definitions/200.html", Title: "Information Disclosure"},
-		},
-	},
-	"H-002": {
-		Impact: "Missing or misconfigured security headers (HSTS, CSP, X-Frame-Options, " +
-			"X-Content-Type-Options). Not exploitable alone; removes layered " +
-			"defences against XSS, clickjacking, and protocol downgrade.",
+		Impact: "Missing, weak, or disclosing HTTP response headers. Missing " +
+			"Content-Security-Policy / Strict-Transport-Security weakens " +
+			"browser-side defences against XSS and protocol downgrade. " +
+			"Missing X-Frame-Options / X-Content-Type-Options / Referrer-Policy " +
+			"removes layered mitigations. Server / X-Powered-By disclose " +
+			"software versions and reduce attacker reconnaissance cost.",
 		References: []types.Reference{
 			{Source: "owasp", ID: "A05:2021", URL: "https://owasp.org/Top10/A05_2021-Security_Misconfiguration/", Title: "OWASP Top 10 — Security Misconfiguration"},
+			{Source: "cwe", ID: "CWE-200", URL: "https://cwe.mitre.org/data/definitions/200.html", Title: "Information Disclosure"},
+			{Source: "cwe", ID: "CWE-693", URL: "https://cwe.mitre.org/data/definitions/693.html", Title: "Protection Mechanism Failure"},
 		},
 	},
 	"V-001": {

@@ -78,17 +78,52 @@ func (d *Discovery) Run(ctx context.Context, client *httpx.Client, ep engine.End
 			// to keep the report focused on HIGH and MEDIUM signal.
 			continue
 		}
+
+		// Passive body inspection. No extra request: rsp.Body is the
+		// same byte slice we already have. When a content signature
+		// matches we upgrade the finding's verification confidence,
+		// relabel the category, and attach a redacted snippet so
+		// operators can see WHY we flagged it.
+		verifMethod := "http-status"
+		verifConf := 1.0
+		labelCat := categoryLabel(category)
+		extraEv := types.Evidence{}
+		haveExtra := false
+		if rsp.StatusCode == http.StatusOK {
+			if ok, signatureLabel, snippet := verifySensitiveContent(p, rsp.Body); ok {
+				category = category + "-verified"
+				labelCat = categoryLabel(category)
+				verifMethod = "body-signature:" + signatureLabel
+				verifConf = 0.99
+				extraEv = types.Evidence{
+					Step:       "content-match",
+					Title:      labelCat,
+					URL:        full,
+					StatusCode: rsp.StatusCode,
+					Notes:      "signature=" + signatureLabel,
+					Snippet:    snippet,
+				}
+				haveExtra = true
+			}
+		}
+
+		evidence := []types.Evidence{{
+			Title:      labelCat,
+			URL:        full,
+			StatusCode: rsp.StatusCode,
+			Notes:      "discovery category=" + category,
+		}}
+		if haveExtra {
+			evidence = append(evidence, extraEv)
+		}
+
 		findings = append(findings, types.Finding{
 			VulnerabilityID: "D-001",
 			Severity:        severity,
 			Description:     fmt.Sprintf("Discovered endpoint: %s (Status: %d)", full, rsp.StatusCode),
 			Request:         types.ScanRequest{URL: full, Method: http.MethodGet},
-			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "http-status"},
-			Evidence: []types.Evidence{{
-				URL:        full,
-				StatusCode: rsp.StatusCode,
-				Notes:      "discovery category=" + category,
-			}},
+			Verification:    types.Verification{Status: "verified", Confidence: verifConf, Method: verifMethod},
+			Evidence:        evidence,
 		})
 	}
 
@@ -250,6 +285,23 @@ func matchesAdminInterface(lower string) bool {
 		return true
 	}
 	return false
+}
+
+// categoryLabel maps an internal category tag to the human-readable
+// label the reporting layer surfaces. Keeps the internal tags
+// machine-friendly (for dedupe / tests) while giving operators the
+// richer labels the spec asks for.
+func categoryLabel(cat string) string {
+	switch cat {
+	case "sensitive-file", "sensitive-file-restricted",
+		"sensitive-file-verified", "sensitive-file-restricted-verified":
+		return "Sensitive Exposure"
+	case "admin-interface", "admin-interface-restricted",
+		"admin-interface-verified", "admin-interface-restricted-verified":
+		return "Debug Endpoint"
+	default:
+		return "Misconfiguration"
+	}
 }
 
 // hasPathSegment returns true iff `seg` appears as a standalone

@@ -174,7 +174,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         // recon checks run once against the base seed only.
         hostChecks := []engine.Check{
                 checks.NewWAFDetection(),
-                checks.NewHeaderFingerprint(),
+                checks.NewSecurityHeaders(),
                 checks.NewVersionAudit(),
                 checks.NewGitExposure(),
                 checks.NewCORSCheck(),

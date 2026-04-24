@@ -22,11 +22,18 @@ var GlobalPaths = []string{
 	"admin", "login", "api", "v1", "config", "backup", "search",
 	"dev", "test", "uploads", "phpinfo.php", "index.php",
 	// sensitive files / VCS / editor / cloud metadata leaks
-	".env", ".env.local", ".env.backup",
-	".git/HEAD", ".git/config", ".gitignore",
+	".env", ".env.local", ".env.backup", ".env.production",
+	".git/HEAD", ".git/config", ".git/index", ".gitignore",
 	".svn/entries", ".hg/hgrc", ".DS_Store",
-	"web.config", "wp-config.php.bak", "config.php.bak",
+	"web.config", "web.config.bak", "wp-config.php.bak",
+	"config.php.bak", "config.bak",
 	"server-status", "server-info",
+	// backups / database dumps
+	"backup.zip", "backup.tar.gz", "db.sql", "dump.sql",
+	// framework configs / credentials frequently left in web root
+	"settings.py", "id_rsa", ".ssh/authorized_keys",
+	// operational / management surfaces
+	"debug", "actuator/health", "actuator/env",
 }
 
 // ScanRequest records everything needed to reproduce the request
