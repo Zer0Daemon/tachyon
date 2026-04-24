@@ -152,10 +152,41 @@ type Finding struct {
 	ChainOrigin *ChainOrigin `json:"chain_origin,omitempty"`
 }
 
+// ScanStats carries the operational telemetry the end-of-run summary
+// block renders. Populated incrementally by the scanner and handed
+// to the text report at save time. Zero values are acceptable for any
+// field — the renderer skips anything that's empty.
+type ScanStats struct {
+	Profile         string        `json:"profile,omitempty"`
+	Duration        time.Duration `json:"duration,omitempty"`
+	Requests        uint64        `json:"requests,omitempty"`
+	EndpointsPhase1 int           `json:"endpoints_phase1,omitempty"`
+	EndpointsPhase2 int           `json:"endpoints_phase2,omitempty"`
+	EndpointsChain  int           `json:"endpoints_chain,omitempty"`
+
+	// Chain-mode telemetry. Only populated when --chain was on.
+	ChainTargets  int `json:"chain_targets,omitempty"`
+	ChainMaxDepth int `json:"chain_max_depth,omitempty"`
+
+	// Feature labels to list on the Features line. Order preserved
+	// so the scanner decides the presentation.
+	Features []string `json:"features,omitempty"`
+
+	// AuthLabel describes the active auth state ("none",
+	// "bearer+cookie", "login+jwt", etc.) for the summary.
+	AuthLabel string `json:"auth_label,omitempty"`
+}
+
 type Results struct {
 	ScanTarget string    `json:"scan_target"`
 	RunDate    string    `json:"run_date"`
 	Findings   []Finding `json:"findings"`
+
+	// Stats carries scan telemetry used by the text renderer.
+	// Machine outputs keep the field with omitempty so it's only
+	// serialised when non-empty — back-compat for any downstream
+	// parser that didn't know about it.
+	Stats *ScanStats `json:"stats,omitempty"`
 }
 
 func (r *Results) ToJSON() ([]byte, error) {

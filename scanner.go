@@ -269,6 +269,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 if cfg.Verbose {
                         log.Println("Phase 2: skipped (stealth profile — passive recon only)")
                 }
+                results.Stats = buildScanStats(cfg, client, scanStart, len(discovered), 0, 0, 0)
                 return saveResultsForConfig(results, cfg)
         }
 
@@ -377,9 +378,12 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         // up to MaxDepth hops, capped by a request budget proportional
         // to the initial attack surface. Chain-derived findings are
         // tagged with ChainOrigin so reports can show provenance.
+        var chainTargetsAdded, chainMaxDepth int
         if cfg.Chain {
-                chained := runChainPhase(ctx, cfg, eng, vulnChecks, scopePolicy, phase2.Findings, len(attackTargets))
-                results.Findings = append(results.Findings, chained...)
+                cr := runChainPhase(ctx, cfg, eng, vulnChecks, scopePolicy, phase2.Findings, len(attackTargets))
+                results.Findings = append(results.Findings, cr.Findings...)
+                chainTargetsAdded = cr.TargetsAdded
+                chainMaxDepth = cr.MaxDepth
         }
 
         if cfg.Searchsploit {
@@ -423,7 +427,85 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         _ = oobProvider.Close()
         results.Findings = append(results.Findings, oobFindings.drain()...)
 
+        results.Stats = buildScanStats(cfg, client, scanStart,
+                len(discovered), len(attackTargets), chainTargetsAdded, chainMaxDepth)
         return saveResultsForConfig(results, cfg)
+}
+
+// buildScanStats gathers the per-run telemetry used by the text
+// renderer's SCAN SUMMARY section. No side effects — pure snapshot
+// of already-collected state at the moment of call.
+func buildScanStats(
+        cfg config.RuntimeConfig,
+        client *httpx.Client,
+        scanStart time.Time,
+        endpointsPhase1, endpointsPhase2, chainTargets, chainDepth int,
+) *types.ScanStats {
+        s := &types.ScanStats{
+                Profile:         cfg.Profile,
+                Duration:        time.Since(scanStart),
+                EndpointsPhase1: endpointsPhase1,
+                EndpointsPhase2: endpointsPhase2,
+                EndpointsChain:  chainTargets,
+                ChainTargets:    chainTargets,
+                ChainMaxDepth:   chainDepth,
+                AuthLabel:       authStatusLabel(cfg),
+                Features:        enabledFeaturesList(cfg),
+        }
+        if client != nil {
+                s.Requests = client.Requests()
+        }
+        return s
+}
+
+// authStatusLabel summarises the auth configuration for the summary
+// block. "none" when nothing's configured; a comma-joined list of
+// active mechanisms otherwise.
+func authStatusLabel(cfg config.RuntimeConfig) string {
+        var parts []string
+        if strings.TrimSpace(cfg.LoginURL) != "" {
+                parts = append(parts, "login")
+        }
+        if strings.TrimSpace(cfg.BearerToken) != "" {
+                parts = append(parts, "bearer")
+        }
+        if strings.TrimSpace(cfg.Cookie) != "" || strings.TrimSpace(cfg.CookieFile) != "" || len(cfg.AuthCookies) > 0 {
+                parts = append(parts, "cookie")
+        }
+        if len(cfg.AuthHeaders) > 0 {
+                parts = append(parts, "headers")
+        }
+        if strings.TrimSpace(cfg.AuthProfile) != "" {
+                parts = append(parts, "profile")
+        }
+        if len(parts) == 0 {
+                return "none"
+        }
+        return strings.Join(parts, "+")
+}
+
+// enabledFeaturesList returns the human-facing feature labels to
+// include on the Features summary line. Order is deterministic
+// (mutate → chain → headless → oob → searchsploit) so the output
+// doesn't flap across runs.
+func enabledFeaturesList(cfg config.RuntimeConfig) []string {
+        var f []string
+        if cfg.MutateEnabled() {
+                f = append(f, "mutate")
+        }
+        if cfg.Chain {
+                f = append(f, "chain")
+        }
+        if cfg.Headless {
+                f = append(f, "headless")
+        }
+        if cfg.OOB {
+                f = append(f, "oob")
+        }
+        if cfg.Searchsploit {
+                f = append(f, "searchsploit")
+        }
+        return f
 }
 
 // oobSink collects OOB-001 findings produced by the collector
@@ -762,6 +844,12 @@ func printTextReport(w io.Writer, results types.Results) {
         printHeaderField(w, st, "Findings", fmt.Sprintf("%d", total))
         fmt.Fprintf(w, "%s╰──────────────────────────────────────────────────────────────────%s\n", st.bold, st.reset)
 
+        // ---- Scan Summary (operational telemetry) ----
+        // Populated by the scanner just before save. Skipped on outputs
+        // that come from tooling that doesn't populate Stats (e.g. the
+        // test harness using printTextReport directly).
+        printScanSummary(w, st, results.Stats)
+
         // ---- Discovered Paths (top of report) ----
         // Surfaces the recursive D-001 → C-001 discovery output up front so
         // operators see the attack surface before scrolling. Pulls URLs
@@ -774,9 +862,9 @@ func printTextReport(w io.Writer, results types.Results) {
         // together.
         printHarvestedEmails(w, st, results.Findings)
 
-        // ---- Summary ----
+        // ---- Findings Summary ----
         fmt.Fprintln(w)
-        printSectionTitle(w, st, "SUMMARY")
+        printSectionTitle(w, st, "FINDINGS SUMMARY")
         printSummaryLine(w, st, sevCounts, verifCounts)
 
         if total == 0 {
@@ -787,12 +875,35 @@ func printTextReport(w io.Writer, results types.Results) {
                 return
         }
 
-        // ---- Actionable findings ----
+        // ---- Actionable findings, grouped by severity ----
+        // Top-level grouping is by severity (CRITICAL → INFO) so the
+        // report's reading order matches triage order. Within each
+        // severity, findings are still grouped by VulnerabilityID —
+        // printFindingGroup handles collapsing multiple same-vuln
+        // instances (different params, different URLs) under one
+        // card with an "N instances" badge.
         if len(ids) > 0 {
                 fmt.Fprintln(w)
-                printSectionTitle(w, st, "FINDINGS — Actionable")
-                for _, id := range ids {
-                        printFindingGroup(w, st, id, grouped[id])
+                printSectionTitle(w, st, "FINDINGS")
+                for _, sev := range []string{"CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"} {
+                        groupsInSev := filterGroupsBySeverity(ids, grouped, sev)
+                        if len(groupsInSev) == 0 {
+                                continue
+                        }
+                        printSeverityHeading(w, st, sev, len(groupsInSev))
+                        for _, id := range groupsInSev {
+                                printFindingGroup(w, st, id, grouped[id])
+                        }
+                }
+                // Any finding whose severity didn't match the
+                // canonical set (misspelled, non-standard) — show
+                // once at the end so it's not silently dropped.
+                other := filterGroupsBySeverity(ids, grouped, "")
+                if len(other) > 0 {
+                        printSeverityHeading(w, st, "OTHER", len(other))
+                        for _, id := range other {
+                                printFindingGroup(w, st, id, grouped[id])
+                        }
                 }
         }
 
@@ -806,6 +917,121 @@ func printTextReport(w io.Writer, results types.Results) {
         }
 
         fmt.Fprintln(w)
+}
+
+// filterGroupsBySeverity returns the subset of vuln-ID groups whose
+// highest-severity finding matches `sev`. Passing "" returns groups
+// whose top severity is none of the canonical levels (the "OTHER"
+// bucket — rare, but we'd rather surface them than hide them).
+func filterGroupsBySeverity(ids []string, grouped map[string][]types.Finding, sev string) []string {
+        canonical := map[string]bool{"CRITICAL": true, "HIGH": true, "MEDIUM": true, "LOW": true, "INFO": true}
+        var out []string
+        for _, id := range ids {
+                top := groupTopSeverity(grouped[id])
+                if sev == "" {
+                        if !canonical[top] {
+                                out = append(out, id)
+                        }
+                        continue
+                }
+                if top == sev {
+                        out = append(out, id)
+                }
+        }
+        return out
+}
+
+// groupTopSeverity returns the highest severity found in a group of
+// findings. "Highest" is the one with the lowest severityRank, which
+// matches the user's intuition (CRITICAL > HIGH > MEDIUM > …).
+func groupTopSeverity(items []types.Finding) string {
+        if len(items) == 0 {
+                return ""
+        }
+        best := strings.ToUpper(strings.TrimSpace(items[0].Severity))
+        bestRank := severityRank(best)
+        for _, f := range items[1:] {
+                sev := strings.ToUpper(strings.TrimSpace(f.Severity))
+                if r := severityRank(sev); r < bestRank {
+                        best, bestRank = sev, r
+                }
+        }
+        return best
+}
+
+// printSeverityHeading renders the per-severity subsection header
+// inside FINDINGS: a coloured glyph + label + the count of distinct
+// vuln IDs that live under it.
+func printSeverityHeading(w io.Writer, st termStyle, sev string, groupCount int) {
+        sym, col, reset := st.severityGlyph(sev)
+        fmt.Fprintf(w, "\n  %s%s%s%s  %s%d group%s%s\n",
+                col, sym, sev, reset,
+                st.dim, groupCount, plural(groupCount), st.reset,
+        )
+}
+
+// printScanSummary renders the operational SCAN SUMMARY block: what
+// the scan ran, how long it took, and how many requests / endpoints
+// went through the wire. Silently skipped when Stats is nil so tests
+// that construct bare Results still render cleanly.
+func printScanSummary(w io.Writer, st termStyle, stats *types.ScanStats) {
+        if stats == nil {
+                return
+        }
+        fmt.Fprintln(w)
+        printSectionTitle(w, st, "SCAN SUMMARY")
+
+        kv := func(label, value string) {
+                fmt.Fprintf(w, "  %s%-14s%s %s\n", st.dim, label, st.reset, value)
+        }
+
+        if stats.Profile != "" {
+                kv("Profile", stats.Profile)
+        }
+        if stats.Duration > 0 {
+                kv("Duration", formatScanDuration(stats.Duration))
+        }
+        if stats.Requests > 0 {
+                kv("Requests", fmt.Sprintf("%d", stats.Requests))
+        }
+        scanned := stats.EndpointsPhase1
+        if stats.EndpointsPhase2 > 0 {
+                scanned = stats.EndpointsPhase1
+                kv("Endpoints", fmt.Sprintf("%d discovered · %d scanned", stats.EndpointsPhase1, stats.EndpointsPhase2))
+        } else if scanned > 0 {
+                kv("Endpoints", fmt.Sprintf("%d discovered", scanned))
+        }
+        if stats.ChainTargets > 0 {
+                kv("Chain", fmt.Sprintf("+%d target%s · depth %d", stats.ChainTargets, plural(stats.ChainTargets), stats.ChainMaxDepth))
+        }
+        if len(stats.Features) > 0 {
+                kv("Features", strings.Join(stats.Features, " · "))
+        }
+        if stats.AuthLabel != "" {
+                kv("Auth", stats.AuthLabel)
+        }
+}
+
+// formatScanDuration renders durations in the same shape the startup
+// block uses ("12s", "3m 15s", "1h 2m"). Whole-second granularity.
+func formatScanDuration(d time.Duration) string {
+        if d < time.Second {
+                return "<1s"
+        }
+        d = d.Round(time.Second)
+        h := d / time.Hour
+        d -= h * time.Hour
+        m := d / time.Minute
+        d -= m * time.Minute
+        s := d / time.Second
+        switch {
+        case h > 0:
+                return fmt.Sprintf("%dh %dm", h, m)
+        case m > 0:
+                return fmt.Sprintf("%dm %ds", m, s)
+        default:
+                return fmt.Sprintf("%ds", s)
+        }
 }
 
 func printHeaderField(w io.Writer, st termStyle, label, value string) {
@@ -962,6 +1188,15 @@ func printFindingGroup(w io.Writer, st termStyle, id string, items []types.Findi
         for idx, f := range items {
                 url := fallback(strings.TrimSpace(f.Request.URL), "unknown URL")
                 fmt.Fprintf(w, "    %s↳%s %s\n", st.dim, st.reset, url)
+                // Provenance line for chain-derived findings. Renders
+                // right under the URL so triage can see at a glance
+                // that this finding came from a follow-up scan, not
+                // the initial attack surface.
+                if f.ChainOrigin != nil {
+                        co := f.ChainOrigin
+                        fmt.Fprintf(w, "      %s↳ source=%s depth=%d parent=%s%s\n",
+                                st.dim, co.Source, co.Depth, co.ParentID, st.reset)
+                }
                 if v := verificationLine(st, f.Verification); v != "" {
                         fmt.Fprintf(w, "      %s\n", v)
                 }
@@ -1024,11 +1259,16 @@ func printEvidence(w io.Writer, st termStyle, evidence []types.Evidence) {
                 if strings.TrimSpace(ev.URL) != "" {
                         fmt.Fprintf(w, "         %s%s%s\n", st.dim, strings.TrimSpace(ev.URL), st.reset)
                 }
+                // Redact sensitive values (cookies, bearer tokens,
+                // JWTs, credential-ish key=value pairs) before
+                // rendering — evidence blobs are operator-facing,
+                // and they routinely get shared in bug reports /
+                // screenshots where raw secrets shouldn't leak.
                 if strings.TrimSpace(ev.Notes) != "" {
-                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, cleanLine(ev.Notes), st.reset)
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, report.RedactSensitive(cleanLine(ev.Notes)), st.reset)
                 }
                 if strings.TrimSpace(ev.Snippet) != "" && shouldPrintSnippet(ev) {
-                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, cleanLine(ev.Snippet), st.reset)
+                        fmt.Fprintf(w, "         %s%s%s\n", st.dim, report.RedactSensitive(cleanLine(ev.Snippet)), st.reset)
                 }
         }
 }
@@ -1511,6 +1751,14 @@ func mutateLevelName(l mutate.Level) string {
 // suffix on Verification.Method so it surfaces in both the terminal
 // output and the JSON/Markdown report without adding a new field.
 // Mutates the slice in place.
+// chainPhaseResult bundles the findings collected during attack
+// chaining with the telemetry the scan summary wants to show.
+type chainPhaseResult struct {
+        Findings     []types.Finding
+        TargetsAdded int
+        MaxDepth     int
+}
+
 // runChainPhase executes the attack-chaining follow-up when --chain
 // is on. Seeds the chain engine with the initial Phase 2 findings,
 // drains new targets depth-by-depth, runs the vuln checks against
@@ -1527,7 +1775,7 @@ func runChainPhase(
         scopePolicy *scope.Scope,
         initialFindings []types.Finding,
         baseSurface int,
-) []types.Finding {
+) chainPhaseResult {
         // Budget: ceil(baseSurface * 0.3) with a floor of 5 so small
         // scans still get some follow-up headroom and a ceiling of
         // 200 so huge Phase-1 surfaces don't blow this out.
@@ -1582,10 +1830,18 @@ func runChainPhase(
         }
 
         var collected []types.Finding
+        maxDepthReached := 0
         for depth := 0; depth < chainEng.MaxDepth(); depth++ {
                 targets := chainEng.Drain(0)
                 if len(targets) == 0 {
                         break
+                }
+                // depth+1 is the depth of the TARGETS we're about to
+                // scan, which is the user-facing "chain depth reached"
+                // value — depth 0 of the engine corresponds to the
+                // first follow-up hop.
+                if depth+1 > maxDepthReached {
+                        maxDepthReached = depth + 1
                 }
                 if cfg.Verbose {
                         log.Printf("Chain: depth=%d running %d check%s × %d target%s",
@@ -1608,13 +1864,17 @@ func runChainPhase(
                 }
         }
 
+        s := chainEng.Stats()
         if cfg.Verbose {
-                s := chainEng.Stats()
                 log.Printf("Chain: produced %d target%s (budget=%d), %d finding%s added",
                         s.Produced, plural(s.Produced), s.Budget,
                         len(collected), plural(len(collected)))
         }
-        return collected
+        return chainPhaseResult{
+                Findings:     collected,
+                TargetsAdded: s.Produced,
+                MaxDepth:     maxDepthReached,
+        }
 }
 
 // tagChainFindings attributes each finding in `batch` back to the

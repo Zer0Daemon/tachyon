@@ -90,7 +90,13 @@ type Client struct {
 	reauth       *reauthenticator
 	reloginEvery int64
 	reqCounter   atomic.Uint64
-	oobProvider  oob.Provider
+	// reqTotal tracks every successful HTTP round-trip the client
+	// initiates, independent of reauth cadence or budget. Used for
+	// end-of-scan reporting. Retries count (the operator cares about
+	// total network volume). Failed dials aren't counted because
+	// sendOnce returns before incrementing on error.
+	reqTotal    atomic.Uint64
+	oobProvider oob.Provider
 
 	// dynHeaders carries auth-related default headers that can mutate
 	// mid-scan (bearer-token rotation, fresh JWT after re-login).
@@ -504,8 +510,14 @@ func (c *Client) sendOnce(ctx context.Context, req *http.Request) (*rawResp, err
 	if err != nil {
 		return nil, err
 	}
+	c.reqTotal.Add(1)
 	return &rawResp{raw: rsp}, nil
 }
+
+// Requests returns the total number of successful HTTP round-trips
+// the client has made since construction. Consumed by the scanner's
+// end-of-run summary; safe to call from any goroutine.
+func (c *Client) Requests() uint64 { return c.reqTotal.Load() }
 
 func isReplayable(req *http.Request) bool {
 	if req.Body == nil || req.Body == http.NoBody {

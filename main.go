@@ -8,6 +8,7 @@ import (
         "fmt"
         "log"
         "os"
+        "strings"
         "time"
 
         "github.com/Zer0Daemon/tachyon/internal/config"
@@ -135,11 +136,11 @@ func main() {
         // --verbose adds a longer detail line underneath.
         fmt.Printf("\n  Target    %s\n", cfg.Target)
         fmt.Printf("  Profile   %s\n", config.ProfileDescription(cfg.Profile))
-        authMode := "none"
-        if len(cfg.AddHeaders) > 0 || cfg.Cookie != "" || cfg.BearerToken != "" || cfg.AuthProfile != "" {
-                authMode = "configured"
+        fmt.Printf("  Rate      %s\n", startupRateSummary(cfg))
+        if feats := startupFeatureSummary(cfg); feats != "" {
+                fmt.Printf("  Features  %s\n", feats)
         }
-        fmt.Printf("  Auth      %s\n", authMode)
+        fmt.Printf("  Auth      %s\n", startupAuthSummary(cfg))
         fmt.Printf("  Est. time %s\n\n", estimateScanDuration(cfg))
 
         if cfg.Verbose {
@@ -415,6 +416,75 @@ Legacy Alias Support (selected options):
 // window (MaxRequests / RPS) and the hard timeout. Real scans usually
 // finish sooner because not every budget slot is spent, but this gives
 // operators a ceiling they can plan around.
+// startupRateSummary renders the rate-limit block for the pre-scan
+// panel: rps, concurrency, and the request budget cap (or
+// "unlimited"). No colour — startup is before the renderer runs.
+func startupRateSummary(cfg config.RuntimeConfig) string {
+        var rps string
+        switch {
+        case cfg.RPS <= 0:
+                rps = "rate unlimited"
+        default:
+                rps = fmt.Sprintf("%g rps", cfg.RPS)
+        }
+        budget := "unlimited"
+        if cfg.MaxRequests > 0 {
+                budget = fmt.Sprintf("budget %d", cfg.MaxRequests)
+        }
+        return fmt.Sprintf("%s · %d threads · %s", rps, cfg.Threads, budget)
+}
+
+// startupFeatureSummary lists optional features that are on for this
+// run. Returns "" when none are active so the caller can skip the
+// whole line.
+func startupFeatureSummary(cfg config.RuntimeConfig) string {
+        var parts []string
+        if cfg.MutateEnabled() {
+                parts = append(parts, "mutate")
+        }
+        if cfg.Chain {
+                parts = append(parts, "chain")
+        }
+        if cfg.Headless {
+                parts = append(parts, "headless")
+        }
+        if cfg.OOB {
+                parts = append(parts, "oob")
+        }
+        if cfg.Searchsploit {
+                parts = append(parts, "searchsploit")
+        }
+        return strings.Join(parts, " · ")
+}
+
+// startupAuthSummary returns a one-line description of the active
+// auth configuration. "none" when nothing is set; otherwise a
+// pipe-separated list of mechanisms ("login", "bearer", "cookie",
+// "headers", "profile") so the operator knows exactly what's
+// attached to each request.
+func startupAuthSummary(cfg config.RuntimeConfig) string {
+        var parts []string
+        if strings.TrimSpace(cfg.LoginURL) != "" {
+                parts = append(parts, "login")
+        }
+        if strings.TrimSpace(cfg.BearerToken) != "" {
+                parts = append(parts, "bearer")
+        }
+        if strings.TrimSpace(cfg.Cookie) != "" || strings.TrimSpace(cfg.CookieFile) != "" || len(cfg.AuthCookies) > 0 {
+                parts = append(parts, "cookie")
+        }
+        if len(cfg.AuthHeaders) > 0 {
+                parts = append(parts, "headers")
+        }
+        if strings.TrimSpace(cfg.AuthProfile) != "" {
+                parts = append(parts, "profile:"+cfg.AuthProfile)
+        }
+        if len(parts) == 0 {
+                return "none"
+        }
+        return "configured (" + strings.Join(parts, ", ") + ")"
+}
+
 func estimateScanDuration(cfg config.RuntimeConfig) string {
         timeout := cfg.Timeout
         if timeout <= 0 {

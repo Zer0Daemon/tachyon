@@ -20,6 +20,11 @@ type htmlFinding struct {
 	Verified    string
 	Confidence  float64
 	Evidence    []types.Evidence
+
+	// ChainOrigin, when non-nil, flags a finding as produced by
+	// the attack-chaining follow-up phase. Template renders a
+	// compact "from source (depth=N, parent=ID)" badge.
+	ChainOrigin *types.ChainOrigin
 }
 
 type htmlSeverityGroup struct {
@@ -62,6 +67,7 @@ func ToHTML(results types.Results) ([]byte, error) {
 			Verified:    f.Verification.Status,
 			Confidence:  f.Verification.Confidence,
 			Evidence:    f.Evidence,
+			ChainOrigin: f.ChainOrigin,
 		})
 	}
 
@@ -114,6 +120,7 @@ func ToHTML(results types.Results) ([]byte, error) {
 
 	tpl, err := template.New("report").Funcs(template.FuncMap{
 		"renderSnippet": renderSnippet,
+		"redactNotes":   renderNotes,
 	}).Parse(htmlTemplate)
 	if err != nil {
 		return nil, err
@@ -217,7 +224,7 @@ const htmlTemplate = `<!doctype html>
       <div class="grid">
       {{ range .Findings }}
         <div class="card sev-{{ .SevLower }}">
-          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span></div>
+          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span>{{ if .ChainOrigin }} <span class="pill" title="chained finding">chain · {{ .ChainOrigin.Source }} · depth {{ .ChainOrigin.Depth }} · parent {{ .ChainOrigin.ParentID }}</span>{{ end }}</div>
           <div class="url">{{ .URL }}</div>
           <div style="margin-top:8px;">{{ .Description }}</div>
           {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
@@ -230,7 +237,7 @@ const htmlTemplate = `<!doctype html>
                 <div class="small">
                   {{ if .Title }}<strong>{{ .Title }}</strong> — {{ end }}
                   {{ if .Step }}step={{ .Step }} | {{ end }}
-                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ .Notes }}{{ end }}
+                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ redactNotes .Notes }}{{ end }}
                 </div>
                 {{ if .Snippet }}<pre>{{ renderSnippet .Snippet .Notes }}</pre>{{ end }}
               </li>
@@ -248,7 +255,7 @@ const htmlTemplate = `<!doctype html>
       <div class="grid">
       {{ range .Findings }}
         <div class="card sev-{{ .SevLower }}">
-          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span></div>
+          <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span>{{ if .ChainOrigin }} <span class="pill" title="chained finding">chain · {{ .ChainOrigin.Source }} · depth {{ .ChainOrigin.Depth }} · parent {{ .ChainOrigin.ParentID }}</span>{{ end }}</div>
           <div class="url">{{ .URL }}</div>
           <div style="margin-top:8px;">{{ .Description }}</div>
           {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
@@ -261,7 +268,7 @@ const htmlTemplate = `<!doctype html>
                 <div class="small">
                   {{ if .Title }}<strong>{{ .Title }}</strong> — {{ end }}
                   {{ if .Step }}step={{ .Step }} | {{ end }}
-                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ .Notes }}{{ end }}
+                  {{ .URL }} (status={{ .StatusCode }}) {{ if .Notes }}— {{ redactNotes .Notes }}{{ end }}
                 </div>
                 {{ if .Snippet }}<pre>{{ renderSnippet .Snippet .Notes }}</pre>{{ end }}
               </li>
@@ -278,8 +285,18 @@ const htmlTemplate = `<!doctype html>
 </body>
 </html>`
 
+// renderNotes redacts sensitive values in an evidence Notes field
+// and HTML-escapes the result. Returned as template.HTML because it
+// was already escaped — otherwise the template would double-escape.
+func renderNotes(notes string) template.HTML {
+	return template.HTML(template.HTMLEscapeString(RedactSensitive(notes)))
+}
+
 func renderSnippet(snippet, notes string) template.HTML {
-	safe := template.HTMLEscapeString(snippet)
+	// Redact sensitive tokens (cookies, bearer tokens, JWTs,
+	// credential-ish key=value pairs) before HTML-escaping so the
+	// shareable report never carries raw session values.
+	safe := template.HTMLEscapeString(RedactSensitive(snippet))
 	// Highlight custom marker tokens from scanner evidence.
 	safe = strings.ReplaceAll(safe, "[[[", `<mark class="payload">`)
 	safe = strings.ReplaceAll(safe, "]]]", `</mark>`)
