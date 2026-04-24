@@ -78,6 +78,28 @@ var refsByID = map[string]Info{
 			{Source: "portswigger", URL: "https://portswigger.net/web-security/sql-injection/blind", Title: "PortSwigger Academy — Blind SQL injection"},
 		},
 	},
+	"S-003": {
+		Impact: "Server-Side Request Forgery. The server-side URL fetcher accepts " +
+			"attacker-supplied destinations and reaches loopback or link-local " +
+			"addresses. Impact is environment-specific: on cloud instances it " +
+			"typically escalates to credential theft via the metadata service " +
+			"(169.254.169.254); in datacenters it reaches internal admin UIs, " +
+			"databases, and management APIs that trust the intranet perimeter. " +
+			"Frequently used as a pivot from a low-privilege external vector " +
+			"to a high-impact internal one.",
+		CVSSBase: 8.6,
+		Remediation: "Validate fetch destinations against an allow-list of approved hosts. " +
+			"Reject loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16), and " +
+			"private ranges (RFC1918, fc00::/7) at the application layer. Run " +
+			"fetchers inside a network namespace or VPC with no route to internal " +
+			"services. Disable redirect-following, or re-validate the final URL " +
+			"after every redirect. On AWS, require IMDSv2 (session-token bound).",
+		References: []types.Reference{
+			{Source: "cwe", ID: "CWE-918", URL: "https://cwe.mitre.org/data/definitions/918.html", Title: "Server-Side Request Forgery (SSRF)"},
+			{Source: "owasp", ID: "A10:2021", URL: "https://owasp.org/Top10/A10_2021-Server-Side_Request_Forgery_%28SSRF%29/", Title: "OWASP Top 10 — SSRF"},
+			{Source: "portswigger", URL: "https://portswigger.net/web-security/ssrf", Title: "PortSwigger Academy — SSRF"},
+		},
+	},
 	"X-001": {
 		Impact: "Reflected XSS lets an attacker execute arbitrary JavaScript in the " +
 			"victim's browser in the target origin's security context. Impact " +

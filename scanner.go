@@ -282,6 +282,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 checks.NewMethodTamper(),
                 checks.NewBackupFiles(),
                 checks.NewSSRFMetadata(),
+                checks.NewSSRF(),
         }
         if cfg.Profile == "aggressive" {
                 vulnChecks = append(vulnChecks,

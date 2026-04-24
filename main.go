@@ -430,6 +430,7 @@ func printPluginList() {
         fmt.Println("  M-001        HTTP method tampering")
         fmt.Println("  B-001        Backup file exposure (common backup extensions)")
         fmt.Println("  SS-001       SSRF via cloud metadata endpoints")
+        fmt.Println("  S-003        SSRF — loopback / localhost / metadata (+ OOB)")
         fmt.Println("  S-002        Blind SQL injection (time-based)        [-A only]")
         fmt.Println("  C-002        OS command injection (time-based)       [-A only]")
         fmt.Println("")
