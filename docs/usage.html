@@ -571,7 +571,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">500 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
         </div>
-        <p>No active injection checks (Phase 2 skipped). Phase 1 recon runs: W-001, H-000, V-000, G-001, CR-001, K-001, J-001, C-001, D-001. Zero payloads in logs.</p>
+        <p>No active injection checks (Phase 2 skipped). Phase 1 recon runs: W-001, H-001, V-000, G-001, CR-001, K-001, J-001, C-001, D-001. Zero payloads in logs.</p>
         <pre>tachyon --target https://example.com -X</pre>
       </div>
       <div class="profile-card polite">
@@ -584,7 +584,7 @@ tachyon --target https://example.com --output-format html --output-file ./report
           <div class="stat"><span class="label">Budget</span><span class="val">2,000 reqs</span></div>
           <div class="stat"><span class="label">Timeout</span><span class="val">5 min</span></div>
         </div>
-        <p>Active checks at a conservative rate. Time-based blind probes excluded. Phase 1: W-001, H-000, V-000, G-001, CR-001, K-001, J-001. Phase 2: S-001, X-001, T-001, R-001, I-001, M-001, B-001, SS-001.</p>
+        <p>Active checks at a conservative rate. Time-based blind probes excluded. Phase 1: W-001, H-001, V-000, G-001, CR-001, K-001, J-001. Phase 2: S-001, X-001, T-001, R-001, I-001, M-001, B-001, SS-001, S-003.</p>
         <pre>tachyon --target https://staging.example.com -P</pre>
       </div>
       <div class="profile-card normal">
@@ -723,6 +723,31 @@ tachyon --target https://example.com -A --no-searchsploit</pre>
 tachyon --target https://example.com -P --email
 <span class="comment"># Suppress harvesting on a normal scan</span>
 tachyon --target https://example.com -N --no-email</pre>
+    </div>
+
+    <div class="flag-card">
+      <div><span class="flag-name">--mutate &lt;level&gt;</span> <span class="flag-alias">--mutate-level &lt;level&gt;</span></div>
+      <div class="flag-desc">Enables the <strong>parameter mutation engine</strong>. Generates toggled / numeric / seeded URL variants per attack-surface endpoint so existing checks exercise broader parameter combinations — no new detection logic, just more ways for S-001/X-001/T-001/etc. to land on interesting code paths.
+      <br/><br/>
+      <strong>Accepted values:</strong> <code>on</code> (enable at normal), <code>low</code>, <code>normal</code>, <code>high</code>. Default: <strong>off</strong>.
+      <br/><br/>
+      <strong>What gets mutated:</strong>
+      <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+        <li><strong>Seed common params</strong> if absent: <code>admin</code>, <code>debug</code>, <code>id</code>, <code>page</code>, <code>q</code>, <code>search</code>, <code>file</code>, <code>url</code>, <code>redirect</code>, <code>next</code>.</li>
+        <li><strong>Bool flips</strong> on present params: <code>admin=true/false</code>, <code>debug=1/0</code>, <code>role=admin</code>, etc.</li>
+        <li><strong>Numeric variants</strong> on numeric-looking values: <code>id=1</code> → <code>0</code>, <code>-1</code>, <code>999999</code> (skipped at <code>low</code>).</li>
+        <li><strong>High level only</strong>: pairs the top-2 seeded params with every existing param for combo coverage.</li>
+      </ul>
+      <br/>
+      <strong>Safety controls:</strong> per-endpoint cap (4/8/12 for low/normal/high), global cap of <strong>+50%</strong> over the attack surface, input dedupe by (path + sorted param names), static assets skipped, scope / rate-limit / retry inherited from the normal pipeline. Findings originating from a mutated URL are tagged <code>source=mutation</code> in <code>Verification.Method</code>.
+      </div>
+      <div class="use-case"><strong>Use case:</strong> Black-box assessments where the crawler only sees a thin slice of the real param surface. Pair with <code>-A</code> for deeper coverage on disposable targets.</div>
+      <pre><span class="comment"># Enable at default (normal) breadth</span>
+tachyon --target https://example.com --mutate on
+<span class="comment"># Explicit level</span>
+tachyon --target https://example.com --mutate high
+<span class="comment"># Equivalent — split flag form</span>
+tachyon --target https://example.com --mutate on --mutate-level high</pre>
     </div>
   </section>
 
@@ -918,7 +943,7 @@ tachyon --target https://internal.example.com --useproxy http://proxy.corp.examp
 
     <div class="flag-card">
       <div><span class="flag-name">--oob</span></div>
-      <div class="flag-desc">Enables OOB callback injection. When set, active checks (S-001, I-001, SS-001, X-001, C-002) mint unique per-probe subdomains and inject them into payloads. Any DNS or HTTP interaction that resolves back to your listener is correlated and reported as an <code>OOB-001</code> finding. <strong>Default: off.</strong></div>
+      <div class="flag-desc">Enables OOB callback injection. When set, active checks (S-001, I-001, SS-001, S-003, X-001, C-002) mint unique per-probe subdomains and inject them into payloads. Any DNS or HTTP interaction that resolves back to your listener is correlated and reported as an <code>OOB-001</code> finding. <strong>Default: off.</strong></div>
       <div class="use-case"><strong>Use case:</strong> Blind SQLi, blind SSTI, out-of-band SSRF, and DNS-pingback XSS that produce no in-band indicator.</div>
       <pre><span class="comment"># Enable OOB with an Interactsh domain</span>
 tachyon --target https://example.com --oob --oob-domain abc123.oast.pro</pre>
@@ -1023,9 +1048,9 @@ tachyon --web --bind 0.0.0.0</pre>
             <td>Identifies Web Application Firewalls by probing for characteristic response headers, status codes, and body patterns. Findings inform probe selection for subsequent checks.</td>
           </tr>
           <tr>
-            <td><span class="check-id">H-000</span></td>
-            <td>Header Fingerprint</td>
-            <td>Analyzes HTTP response headers for server version disclosure, missing security headers (HSTS, X-Frame-Options, CSP, Permissions-Policy), and information leakage.</td>
+            <td><span class="check-id">H-001</span></td>
+            <td>Security Headers</td>
+            <td>Passive analysis of response headers. Flags missing <strong>HIGH</strong>: Content-Security-Policy, Strict-Transport-Security (HTTPS only). <strong>MEDIUM</strong>: X-Frame-Options, X-Content-Type-Options, Referrer-Policy. <strong>LOW</strong>: Server / X-Powered-By disclosure. Runs once per host (aggregated from the base-URL response — no per-endpoint noise). Zero extra HTTP cost.</td>
           </tr>
           <tr>
             <td><span class="check-id">V-000</span></td>
@@ -1065,7 +1090,7 @@ tachyon --web --bind 0.0.0.0</pre>
           <tr>
             <td><span class="check-id">D-001</span></td>
             <td>Path Discovery</td>
-            <td>Brute-forces common paths, sensitive files, and VCS metadata (<code>.git/HEAD</code>, <code>.env</code>, <code>.DS_Store</code>, <code>web.config</code>, etc.) using the built-in wordlist plus <code>--wordlist</code> additions. Hits are recursively fed back into C-001.</td>
+            <td>Brute-forces sensitive paths, backup files, VCS metadata, and admin / debug surfaces from the built-in wordlist plus <code>--wordlist</code> additions. Covers <code>.env</code>/<code>.env.production</code>, <code>.git/HEAD</code>/<code>config</code>/<code>index</code>, <code>backup.zip</code>, <code>backup.tar.gz</code>, <code>db.sql</code>, <code>dump.sql</code>, <code>id_rsa</code>, <code>.ssh/authorized_keys</code>, <code>actuator/health</code>/<code>env</code>, <code>phpinfo.php</code>, and more. When a 200 arrives, <strong>passive body-pattern verification</strong> elevates confidence: matches against <code>DB_PASSWORD</code>, <code>BEGIN RSA PRIVATE KEY</code>, Git <code>DIRC</code> magic, SQL <code>CREATE TABLE</code>, Spring Actuator <code>propertySources</code>, etc. Secret values are <em>redacted</em> in the evidence snippet (first 6 chars, rest obscured). Hits are recursively fed back into C-001.</td>
           </tr>
         </tbody>
       </table>
@@ -1122,7 +1147,13 @@ tachyon --web --bind 0.0.0.0</pre>
             <td><span class="check-id">SS-001</span></td>
             <td>SSRF — Cloud Metadata</td>
             <td>Polite+</td>
-            <td>Injects cloud metadata service URLs (AWS IMDSv1/v2, GCP, Azure) into URL and path parameters to detect Server-Side Request Forgery. Enabled by default for all non-stealth profiles.</td>
+            <td>Injects cloud metadata service URLs (AWS IMDSv1/v2, GCP, Azure) into URL and path parameters to detect Server-Side Request Forgery. Confirms via provider-specific <strong>fingerprint in response body</strong> (e.g. <code>instance-id</code>, <code>AccessKeyId</code>).</td>
+          </tr>
+          <tr>
+            <td><span class="check-id">S-003</span></td>
+            <td>SSRF — Loopback / Metadata</td>
+            <td>Polite+</td>
+            <td>Lightweight SSRF probe complementing SS-001. Targets <code>http://127.0.0.1</code>, <code>http://localhost</code>, <code>http://169.254.169.254</code>, and an OOB payload on URL-fetcher-looking params only (<code>url</code>, <code>src</code>, <code>callback</code>, <code>webhook</code>, <code>proxy</code>, <code>image</code>, …). Confirms when the payload host is echoed alongside a connect-error fragment (<code>connection refused</code>, <code>ECONNREFUSED</code>, <code>dial tcp</code>, <code>no route to host</code>). Capped at 2 params × 4 probes per endpoint; stops at first hit per param.</td>
           </tr>
           <tr>
             <td><span class="check-id">S-002</span></td>

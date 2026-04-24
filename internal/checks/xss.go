@@ -8,17 +8,38 @@ import (
         "fmt"
         "net/http"
         "net/url"
+        "sort"
         "strings"
 
+        "github.com/Zer0Daemon/tachyon/internal/browser"
         "github.com/Zer0Daemon/tachyon/internal/engine"
         "github.com/Zer0Daemon/tachyon/internal/httpx"
         "github.com/Zer0Daemon/tachyon/internal/oob"
         "github.com/Zer0Daemon/tachyon/types"
 )
 
-type XSS struct{}
+// maxHeadlessPerEndpoint caps the number of browser verifications we
+// run for a single endpoint. Headless runs are expensive (real
+// browser, real navigation), so we prioritise candidates by context
+// and spend the budget on the most promising ones.
+const maxHeadlessPerEndpoint = 3
+
+type XSS struct {
+        // Verifier, when non-nil, enables headless-browser confirmation
+        // of reflection candidates. Wired in by the scanner when
+        // --headless is set. Nil means the original reflection-only
+        // flow runs unchanged.
+        Verifier *browser.Verifier
+}
 
 func NewXSS() *XSS { return &XSS{} }
+
+// NewXSSWithVerifier returns an XSS check that will headless-verify
+// reflection candidates via the supplied Verifier. A nil verifier is
+// equivalent to NewXSS().
+func NewXSSWithVerifier(v *browser.Verifier) *XSS {
+        return &XSS{Verifier: v}
+}
 
 func (x *XSS) ID() string          { return "X-001" }
 func (x *XSS) Name() string        { return "XSS Scanner" }
@@ -70,6 +91,14 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
         // so the OOB callback is the only observable.
         x.fireOOB(ctx, client, base, names)
 
+        // When headless verification is enabled, we collect every
+        // reflection we see and run browser confirmation on the
+        // priority-sorted candidates afterwards. When it's disabled
+        // we preserve the original short-circuit-on-first-hit
+        // behaviour so the non-headless flow is unchanged.
+        headless := x.Verifier != nil
+        var candidates []xssCandidate
+
         // ----------------------------------------------------------------
         // Phase A: GET parameter fuzzing.
         // ----------------------------------------------------------------
@@ -94,6 +123,13 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
                                 continue
                         }
 
+                        if headless {
+                                if c, ok := x.collectCandidate(p.Name, payload, marker, baseVal, "GET", "", u.String(), baseURL.String(), baseRsp, rsp); ok {
+                                        candidates = append(candidates, c)
+                                }
+                                continue
+                        }
+
                         if f := x.evaluateReflection(ctx, client, base, p.Name, payload, marker, marker2, baseVal, "GET", u.String(), baseURL.String(), baseRsp, rsp); f != nil {
                                 return []types.Finding{*f}, nil, nil
                         }
@@ -106,6 +142,12 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
         for _, p := range params {
                 for _, payload := range payloads {
                         for _, bodyType := range []string{"form", "json"} {
+                                if headless {
+                                        if c, ok := x.collectPostCandidate(ctx, client, base.String(), p.Name, payload, marker, bodyType); ok {
+                                                candidates = append(candidates, c)
+                                        }
+                                        continue
+                                }
                                 if f := x.tryPostPayload(ctx, client, base.String(), p.Name, payload, marker, bodyType); f != nil {
                                         return []types.Finding{*f}, nil, nil
                                 }
@@ -113,6 +155,11 @@ func (x *XSS) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint)
                 }
         }
 
+        if headless {
+                if f := x.verifyCandidates(ctx, base, marker, candidates); f != nil {
+                        return []types.Finding{*f}, nil, nil
+                }
+        }
         return nil, nil, nil
 }
 
@@ -155,6 +202,270 @@ func (x *XSS) fireOOB(ctx context.Context, client *httpx.Client, base *url.URL, 
                         u.RawQuery = q.Encode()
                         _, _ = client.Get(ctx, u.String())
                 }
+        }
+}
+
+// xssCandidate captures a reflection hit for later prioritised
+// headless verification. The raw response snippet is kept so the
+// non-executing fallback finding still has meaningful evidence.
+type xssCandidate struct {
+        param      string
+        payload    string
+        method     string // "GET" or "POST"
+        bodyType   string // "" for GET, "form"/"json" for POST
+        ctxKind    string
+        reqURL     string
+        baseReqURL string
+        baseVal    string
+        statusCode int
+        baseStatus int
+        snippet    string
+        baseSnippet string
+        bodyBytes  []byte
+}
+
+// contextPriority maps an HTML-context label to a numeric weight used
+// when we have to choose which candidates get scarce headless-run
+// budget. Lower is higher priority.
+//
+//   script context        → executes JS directly, most dangerous
+//   attribute contexts    → `onerror=`, `javascript:`, event handlers
+//   plain text / HTML     → needs a tag break, weakest of the three
+func contextPriority(ctxKind string) int {
+        switch ctxKind {
+        case "script":
+                return 0
+        case "url-attribute":
+                return 1
+        case "attribute-double-quote", "attribute-single-quote", "attribute-unquoted":
+                return 2
+        case "text":
+                return 3
+        default:
+                return 4
+        }
+}
+
+// collectCandidate records a GET reflection hit that we'll later try
+// to headless-verify. Uses the same "marker + unescaped payload"
+// heuristic as evaluateReflection, but skips the second-stage
+// confirmation fetch because the headless run is a stronger signal.
+func (x *XSS) collectCandidate(param, payload, marker, baseVal, method, bodyType, reqURL, baseReqURL string, baseRsp, rsp *httpx.Response) (xssCandidate, bool) {
+        if rsp == nil {
+                return xssCandidate{}, false
+        }
+        bodyStr := string(rsp.Body)
+        ct := strings.ToLower(rsp.Header.Get("Content-Type"))
+        isHTML := strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml")
+        if !isHTML || !strings.Contains(bodyStr, marker) || !looksUnescaped(bodyStr, marker, payload) {
+                return xssCandidate{}, false
+        }
+        ctxKind := classifyHTMLContext(bodyStr, marker)
+        if ctxKind == "comment" {
+                return xssCandidate{}, false
+        }
+        c := xssCandidate{
+                param:      param,
+                payload:    payload,
+                method:     method,
+                bodyType:   bodyType,
+                ctxKind:    ctxKind,
+                reqURL:     reqURL,
+                baseReqURL: baseReqURL,
+                baseVal:    baseVal,
+                statusCode: rsp.StatusCode,
+                snippet:    snippetAroundHighlighted(bodyStr, marker, 200),
+                bodyBytes:  rsp.Body,
+        }
+        if baseRsp != nil {
+                c.baseStatus = baseRsp.StatusCode
+                c.baseSnippet = snippetAround(string(baseRsp.Body), baseVal, 180)
+        }
+        return c, true
+}
+
+// collectPostCandidate issues the POST probe and records a reflection
+// hit as a candidate for later headless verification. Mirrors
+// tryPostPayload's detection rules without the early finding return.
+func (x *XSS) collectPostCandidate(ctx context.Context, client *httpx.Client, targetURL, param, payload, marker, bodyType string) (xssCandidate, bool) {
+        var body, ct string
+        switch bodyType {
+        case "json":
+                body = fmt.Sprintf(`{"%s":%q}`, param, payload)
+                ct = "application/json"
+        default:
+                body = url.Values{param: {payload}}.Encode()
+                ct = "application/x-www-form-urlencoded"
+        }
+        req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewBufferString(body))
+        if err != nil {
+                return xssCandidate{}, false
+        }
+        req.Header.Set("Content-Type", ct)
+        rsp, err := client.Do(ctx, req)
+        if err != nil || rsp == nil {
+                return xssCandidate{}, false
+        }
+        bodyStr := string(rsp.Body)
+        respCT := strings.ToLower(rsp.Header.Get("Content-Type"))
+        isHTML := strings.Contains(respCT, "text/html") || strings.Contains(respCT, "application/xhtml")
+        if !isHTML || !strings.Contains(bodyStr, marker) || !looksUnescaped(bodyStr, marker, payload) {
+                return xssCandidate{}, false
+        }
+        ctxKind := classifyHTMLContext(bodyStr, marker)
+        if ctxKind == "comment" {
+                return xssCandidate{}, false
+        }
+        return xssCandidate{
+                param:      param,
+                payload:    payload,
+                method:     "POST",
+                bodyType:   bodyType,
+                ctxKind:    ctxKind,
+                reqURL:     targetURL,
+                statusCode: rsp.StatusCode,
+                snippet:    snippetAroundHighlighted(bodyStr, marker, 200),
+                bodyBytes:  rsp.Body,
+        }, true
+}
+
+// verifyCandidates runs the prioritised, deduplicated candidate list
+// through the headless browser and emits either a VERIFIED HIGH
+// finding (on real JS execution) or a LOW reflection-only finding.
+// Returns nil when there are no candidates at all.
+func (x *XSS) verifyCandidates(ctx context.Context, base *url.URL, marker string, candidates []xssCandidate) *types.Finding {
+        if len(candidates) == 0 {
+                return nil
+        }
+
+        // Dedup by (param, method, bodyType, ctxKind): multiple
+        // payloads landing in the same execution context for the same
+        // param are the same signal and don't need separate browser
+        // runs. Keeps the per-endpoint cap from being burned on
+        // near-duplicates.
+        seen := map[string]bool{}
+        uniq := candidates[:0]
+        for _, c := range candidates {
+                key := c.param + "|" + c.method + "|" + c.bodyType + "|" + c.ctxKind
+                if seen[key] {
+                        continue
+                }
+                seen[key] = true
+                uniq = append(uniq, c)
+        }
+        candidates = uniq
+
+        sort.SliceStable(candidates, func(i, j int) bool {
+                return contextPriority(candidates[i].ctxKind) < contextPriority(candidates[j].ctxKind)
+        })
+
+        limit := maxHeadlessPerEndpoint
+        if limit > len(candidates) {
+                limit = len(candidates)
+        }
+
+        for i := 0; i < limit; i++ {
+                c := candidates[i]
+                verifyURL := c.reqURL
+                // POST candidates can't be reproduced by the browser
+                // via a simple navigation; fall back to a GET-shaped
+                // replay so we still observe execution when the
+                // reflection is idempotent across methods. If the
+                // server only reflects via POST the headless run
+                // won't fire, and we'll drop to the reflection-only
+                // branch below.
+                if c.method == http.MethodPost {
+                        u := *base
+                        q := u.Query()
+                        q.Set(c.param, c.payload)
+                        u.RawQuery = q.Encode()
+                        verifyURL = u.String()
+                }
+                sig := x.Verifier.Verify(ctx, verifyURL, marker)
+                if sig.Executed() {
+                        return x.buildVerifiedFinding(c, marker, sig, verifyURL)
+                }
+        }
+
+        // No execution observed — fall back to a low-confidence
+        // reflection-only finding so the operator still sees the
+        // signal but isn't handed a false HIGH.
+        best := candidates[0]
+        return x.buildReflectionOnlyFinding(best, marker)
+}
+
+// buildVerifiedFinding produces a VERIFIED HIGH X-001 finding with
+// the execution signal embedded in the evidence.
+func (x *XSS) buildVerifiedFinding(c xssCandidate, marker string, sig browser.Signal, verifyURL string) *types.Finding {
+        reason := "headless-execution"
+        details := ""
+        switch {
+        case sig.AlertFired:
+                reason = "headless-alert"
+                details = "alert text=" + sig.AlertText
+        case sig.TitleContains:
+                reason = "headless-title"
+                details = "title=" + sig.Title
+        case sig.BodyContains:
+                reason = "headless-dom"
+                details = "marker present in live DOM after load"
+        }
+
+        evidence := []types.Evidence{
+                {
+                        Step:       "base",
+                        Title:      "Base Case: normal response",
+                        URL:        c.baseReqURL,
+                        StatusCode: c.baseStatus,
+                        Snippet:    c.baseSnippet,
+                        Notes:      "no attack payload",
+                },
+                {
+                        Step:       "trigger",
+                        Title:      "Trigger Case: reflected payload",
+                        URL:        c.reqURL,
+                        StatusCode: c.statusCode,
+                        Snippet:    c.snippet,
+                        Notes:      "marker=" + marker + " payload=" + c.payload + " context=" + c.ctxKind,
+                },
+                {
+                        Step:  "confirm",
+                        Title: "Confirm: headless browser execution",
+                        URL:   verifyURL,
+                        Notes: reason + ": " + details,
+                },
+        }
+        return &types.Finding{
+                VulnerabilityID: "X-001",
+                Severity:        "HIGH",
+                Description:     fmt.Sprintf("Reflected XSS verified via headless browser at %s (Param: %s, Context: %s, Method: %s)", c.reqURL, c.param, c.ctxKind, c.method),
+                Remediation:     "Implement output encoding and consider a strict Content-Security-Policy (CSP).",
+                Request:         types.ScanRequest{URL: c.reqURL, Method: c.method},
+                HTTPResponse:    c.bodyBytes,
+                Verification:    types.Verification{Status: "verified", Confidence: 0.99, Method: reason},
+                Evidence:        evidence,
+        }
+}
+
+// buildReflectionOnlyFinding emits a LOW severity finding when the
+// reflection never produced execution in the browser. Kept so the
+// operator still sees the reflection, but explicitly downgraded so
+// the reviewer doesn't spend triage time on it.
+func (x *XSS) buildReflectionOnlyFinding(c xssCandidate, marker string) *types.Finding {
+        return &types.Finding{
+                VulnerabilityID: "X-001",
+                Severity:        "LOW",
+                Description:     fmt.Sprintf("Reflected input at %s did not execute under headless verification (Param: %s, Context: %s, Method: %s)", c.reqURL, c.param, c.ctxKind, c.method),
+                Remediation:     "Ensure reflected input is encoded for its output context; consider a strict Content-Security-Policy (CSP).",
+                Request:         types.ScanRequest{URL: c.reqURL, Method: c.method},
+                HTTPResponse:    c.bodyBytes,
+                Verification:    types.Verification{Status: "suspected", Confidence: 0.35, Method: "reflection-only+headless-negative"},
+                Evidence: []types.Evidence{{
+                        URL:        c.reqURL,
+                        StatusCode: c.statusCode,
+                        Snippet:    c.snippet,
+                        Notes:      "marker=" + marker + " payload=" + c.payload + " context=" + c.ctxKind + " — browser did not execute",
+                }},
         }
 }
 

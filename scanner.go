@@ -15,6 +15,7 @@ import (
         "sync"
         "time"
 
+        "github.com/Zer0Daemon/tachyon/internal/browser"
         "github.com/Zer0Daemon/tachyon/internal/checks"
         "github.com/Zer0Daemon/tachyon/internal/config"
         "github.com/Zer0Daemon/tachyon/internal/engine"
@@ -273,9 +274,25 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         if cfg.Verbose {
                 log.Printf("Phase 2: Active vulnerability checks (profile=%s)\n", cfg.Profile)
         }
+
+        // Headless XSS verifier: allocated only when --headless is on
+        // and torn down before Phase 2 returns so the Chrome process
+        // doesn't linger past the scan.
+        var xssCheck *checks.XSS
+        if cfg.Headless {
+                verifier := browser.New()
+                defer verifier.Close()
+                xssCheck = checks.NewXSSWithVerifier(verifier)
+                if cfg.Verbose {
+                        log.Println("X-001: headless browser verification enabled")
+                }
+        } else {
+                xssCheck = checks.NewXSS()
+        }
+
         vulnChecks := []engine.Check{
                 checks.NewSQLInjection(),
-                checks.NewXSS(),
+                xssCheck,
                 checks.NewTraversal(),
                 checks.NewOpenRedirect(),
                 checks.NewSSTI(),

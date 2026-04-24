@@ -142,6 +142,13 @@ type RuntimeConfig struct {
 	// (5xx, 429, connection reset, timeout). 0 disables retry.
 	Retries int
 
+	// Headless enables the chromedp-backed XSS confirmation stage
+	// in X-001. When off (default), the XSS check relies purely on
+	// reflection + context heuristics. When on, reflection-positive
+	// candidates are loaded in a real browser and only upgraded to
+	// VERIFIED HIGH when JavaScript actually executes.
+	Headless bool
+
 	// RetryDelay is the base delay for exponential backoff between
 	// retries; actual wait is `base * 2^attempt ± 25% jitter`.
 	RetryDelay time.Duration
@@ -232,6 +239,11 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	var retryDelayRaw string
 	fs.IntVar(&cfg.Retries, "retries", cfg.Retries, "")
 	fs.StringVar(&retryDelayRaw, "retry-delay", "", "")
+
+	// --headless enables the chromedp-backed X-001 verifier. Off by
+	// default because it requires a local Chrome/Chromium binary and
+	// adds per-endpoint browser cost.
+	fs.BoolVar(&cfg.Headless, "headless", false, "")
 
 	// Legacy compatibility aliases/options
 	fs.BoolVar(&cfg.ShowHelp, "Help", false, "")

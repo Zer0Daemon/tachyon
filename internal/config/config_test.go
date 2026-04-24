@@ -228,6 +228,23 @@ func TestParseArgs_InvalidHeader(t *testing.T) {
 	}
 }
 
+func TestParseArgs_HeadlessFlag(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--target", "http://example.com"})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if cfg.Headless {
+		t.Fatalf("Headless should default off")
+	}
+	cfg, err = ParseArgs([]string{"--target", "http://example.com", "--headless"})
+	if err != nil {
+		t.Fatalf("ParseArgs error: %v", err)
+	}
+	if !cfg.Headless {
+		t.Fatalf("--headless should enable Headless")
+	}
+}
+
 func TestParseArgs_InvalidCookieFileLine(t *testing.T) {
 	td := t.TempDir()
 	cf := filepath.Join(td, "badcookies.txt")
