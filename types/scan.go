@@ -104,6 +104,24 @@ type Impact struct {
 	CVSSBase float64 `json:"cvss_base,omitempty"`
 }
 
+// ChainOrigin tags a finding that was produced by a chained follow-up
+// scan rather than the initial attack-surface pass. Source names the
+// rule family that triggered the follow-up ("ssrf-chain",
+// "redirect-chain", "traversal-chain"). ParentID / ParentURL name the
+// upstream finding that provided the lead. Depth is 1 for findings
+// triggered directly off an initial-scan finding, 2 for ones triggered
+// off a depth-1 chained finding, and so on.
+//
+// The attached pointer is nil for non-chained findings, so JSON
+// consumers get back-compat output by default. Renderers that want
+// to surface the chain origin can look for this field.
+type ChainOrigin struct {
+	Source    string `json:"source,omitempty"`
+	ParentID  string `json:"parent_id,omitempty"`
+	ParentURL string `json:"parent_url,omitempty"`
+	Depth     int    `json:"depth,omitempty"`
+}
+
 type Finding struct {
 	VulnerabilityID string
 	Severity        string
@@ -128,6 +146,10 @@ type Finding struct {
 	Impact           *Impact       `json:"impact,omitempty"`
 	References       []Reference   `json:"references,omitempty"`
 	SeverityOriginal string        `json:"severity_original,omitempty"`
+
+	// ChainOrigin is set only on findings produced by the attack-
+	// chaining follow-up phase. Nil on everything else.
+	ChainOrigin *ChainOrigin `json:"chain_origin,omitempty"`
 }
 
 type Results struct {

@@ -208,6 +208,8 @@ Profiles:
                     Phase 1:  W-001 + H-000 + V-000 + G-001 + CR-001 + K-001 + J-001
                     Phase 2:  skipped
                     Email:    on (passive regex, no extra requests)
+                    Chain:    off   (Phase 2 skipped — nothing to chain)
+                    Headless: off
 
   -P  polite        Active checks, conservative rate. No time-based probes.
                     Use for: authorized assessments on shared staging,
@@ -216,6 +218,8 @@ Profiles:
                     Phase 1:  W-001 + H-000 + V-000 + G-001 + CR-001 + K-001 + J-001
                     Phase 2:  S-001 + X-001 + T-001 + R-001 + I-001 + M-001 + B-001 + SS-001
                     Email:    off (minimize PII collection; --email to enable)
+                    Chain:    off   (conservative rate; --chain to enable)
+                    Headless: off   (browser cost; --headless to enable)
 
   -N  normal        Balanced everyday scanning (default).
                     Use for: routine sweeps on targets you control.
@@ -223,6 +227,8 @@ Profiles:
                     Phase 1:  same as polite
                     Phase 2:  same as polite
                     Email:    on
+                    Chain:    off   (opt in with --chain)
+                    Headless: off   (opt in with --headless)
 
   -A  aggressive    All checks, high concurrency, searchsploit enabled.
                     Use for: CTFs, internal authorized tests, CI against
@@ -231,10 +237,13 @@ Profiles:
                     Phase 1:  same as polite
                     Phase 2:  all of normal + S-002 blind SQLi + C-002 cmd injection
                     Email:    on
+                    Chain:    on    (+30%% budget, depth 2 follow-up)
+                    Headless: on    (chromedp XSS confirmation)
 
   Legacy -S is accepted as an alias for -X stealth.
-  Explicit --threads / --rps / --max-requests / --timeout override
-  profile defaults.
+  Explicit --threads / --rps / --max-requests / --timeout / --chain /
+  --headless override profile defaults — passing --chain=false under
+  -A, for example, keeps the aggressive posture but disables chaining.
 
 Performance / Safety Controls:
   --rps <float>            Global request rate limit (requests/sec). 0 disables.
@@ -276,6 +285,28 @@ Detection Extensions:
                            tagged with "source=mutation" in Verification.
   --mutate-level <level>   Explicit level (low|normal|high) when --mutate
                            is passed as a bare "on" token.
+  --headless               Confirm reflected XSS (X-001) in a real headless
+                           browser. Reflection-positive candidates are
+                           loaded via chromedp and only upgraded to
+                           VERIFIED HIGH when JavaScript actually executes
+                           (alert(marker), title mutation, or DOM writeback).
+                           Reflection without execution is downgraded to
+                           LOW. Off by default — requires a local
+                           Chrome/Chromium binary and adds per-endpoint
+                           browser cost. Max 3 browser runs per endpoint,
+                           prioritised by context (script > attribute >
+                           text).
+  --chain                  Enable attack-chaining follow-up phase. After
+                           Phase 2, high-confidence findings (SSRF S-003 /
+                           SS-001, open redirect R-001, traversal T-001)
+                           are mined for new scan targets (URLs / IPs
+                           disclosed in the response body). Targets are
+                           scope-filtered, deduplicated, and fed back
+                           through the vuln checks up to depth 2. Budget
+                           is capped at +30%% of the initial attack
+                           surface. Chained findings are tagged with a
+                           "chain_origin" field so reports can show
+                           provenance. Off by default.
   --email                  Force-enable the crawler's email harvester
                            (regex-scrapes HTML + JS bundles the crawler
                            already fetched; zero extra HTTP cost).
@@ -289,24 +320,42 @@ Detection Extensions:
 Authentication (Global):
   --auth-profile <name|path>  Reusable auth profile (builtin: api,browser-session or json/yaml file)
   --auth-header <k:v>         Add authenticated header (repeatable, high precedence)
+  --auth-cookie "<name=value>"  Add a Cookie name=value entry (repeatable).
+                              Folded into a single Cookie header and loaded
+                              into the jar so subsequent Set-Cookie rotations
+                              are honoured. Prefer over --cookie for composing
+                              multiple cookies.
   --cookie "<k=v; ...>"       Global Cookie header shortcut
   --cookie-file <path>        Load cookies from Netscape/curl cookie file
   --bearer-token <token>      Sets Authorization: Bearer <token>
   --auth-required             Fail fast when no auth header/cookie is configured
 
-Form-Based Login (Auto-Auth):
-  Tachyon can POST credentials to a login form before scanning and
-  transparently re-authenticate on session expiry (401 or redirect-to-login).
+Login (Auto-Auth):
+  Tachyon can POST credentials before scanning and transparently
+  re-authenticate on session expiry (401 / 403 / redirect-to-login).
+  Supports both form-encoded and JSON login endpoints, and auto-adopts
+  JWTs returned in the login response (or rotated mid-scan via
+  Authorization / Set-Cookie / JSON body) as a Bearer header for
+  subsequent requests. Near-expiry tokens trigger a proactive re-login.
 
-  --login-url <url>           URL of the login form endpoint (required to enable)
+  --login-url <url>           URL of the login endpoint (required to enable)
   --login-user <user>         Username / login credential
   --login-pass <pass>         Password / login credential
   --user <user>               Alias for --login-user
   --pass <pass>               Alias for --login-pass
   --login-user-field <name>   Form field name for username (default: username)
   --login-pass-field <name>   Form field name for password (default: password)
+  --login-data "<raw-body>"   Raw form-encoded login body. Supports {{user}}
+                              and {{pass}} placeholders (URL-encoded). When
+                              set, overrides the auto-built user/pass form.
+                              Example: --login-data 'email={{user}}&pw={{pass}}'
+  --login-json "<raw-json>"   Raw JSON login body. Supports {{user}} and
+                              {{pass}} placeholders (JSON-escaped). Sent with
+                              Content-Type: application/json. Mutually
+                              exclusive with --login-data.
+                              Example: --login-json '{"email":"{{user}}","password":"{{pass}}"}'
   --relogin-every <n>         Proactively re-authenticate every N requests.
-                              0 = reactive only (re-auth on 401/redirect).
+                              0 = reactive only (re-auth on 401/403/redirect).
 
 Scope:
   --scope <file>              Path to a YAML scope file declaring in_scope /

@@ -168,6 +168,14 @@ type RuntimeConfig struct {
 	// VERIFIED HIGH when JavaScript actually executes.
 	Headless bool
 
+	// Chain enables the attack-chaining follow-up pipeline: after
+	// Phase 2, high-confidence findings (SSRF, open redirect,
+	// traversal) are mined for new scan targets, which are fed back
+	// through the vuln checks. Bounded by depth + request budget —
+	// see internal/chain for specifics. Off by default because it
+	// extends the request budget by up to ~30%.
+	Chain bool
+
 	// RetryDelay is the base delay for exponential backoff between
 	// retries; actual wait is `base * 2^attempt ± 25% jitter`.
 	RetryDelay time.Duration
@@ -272,6 +280,11 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	// adds per-endpoint browser cost.
 	fs.BoolVar(&cfg.Headless, "headless", false, "")
 
+	// --chain enables the attack-chaining follow-up phase. Off by
+	// default because it extends the request budget; --chain does
+	// not imply --mutate or --headless.
+	fs.BoolVar(&cfg.Chain, "chain", false, "")
+
 	// Legacy compatibility aliases/options
 	fs.BoolVar(&cfg.ShowHelp, "Help", false, "")
 	fs.BoolVar(&cfg.ShowHelp, "help", false, "")
@@ -353,6 +366,13 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}
+
+	// Snapshot which flags the caller explicitly passed. Used by
+	// applyProfileDefaults to skip its overrides when the user has
+	// already made a choice — otherwise we'd silently clobber
+	// `--chain=false`-style intent with a profile default.
+	explicitlySet := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicitlySet[f.Name] = true })
 
 	// Apply precedence: explicit tachyon target > host > url alias.
 	cfg.Target = strings.TrimSpace(target)
@@ -466,7 +486,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		cfg.Output = "html"
 		cfg.OutputPath = strings.TrimRight(cfg.SaveDir, "/") + "/tachyon-report.html"
 	}
-	applyProfileDefaults(&cfg)
+	applyProfileDefaults(&cfg, explicitlySet)
 	if noSearchsploit {
 		cfg.Searchsploit = false
 	}
@@ -516,8 +536,8 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	if err != nil {
 		return cfg, fmt.Errorf("invalid auth profile: %w", err)
 	}
-	seen := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	// Re-use the explicit-flag snapshot taken right after Parse.
+	seen := explicitlySet
 
 	finalHeaders := make([]string, 0, len(cfg.AddHeaders)+len(prof.Headers)+len(cfg.AuthHeaders)+4)
 	finalHeaders = append(finalHeaders, cfg.AddHeaders...)   // lowest precedence (legacy)
@@ -653,7 +673,18 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 //            blind checks, and high concurrency.
 //
 // The ProfileDescription() function surfaces these to users via --help.
-func applyProfileDefaults(cfg *RuntimeConfig) {
+func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
+	// setIfUnset is the canonical way to turn on a bool feature as
+	// part of a profile default: only act when the caller didn't
+	// pass the flag themselves. Keeps `--chain=false` / `--headless=false`
+	// respectful of the user's intent even under the aggressive profile.
+	setIfUnset := func(name string, target *bool, value bool) {
+		if explicitlySet[name] {
+			return
+		}
+		*target = value
+	}
+
 	switch cfg.Profile {
 	case "stealth":
 		if cfg.Threads == 50 {
@@ -673,6 +704,10 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		// Stealth is passive recon only; email harvest is a free
 		// regex pass over bytes already on the wire, so it's on.
 		cfg.EmailHarvest = true
+		// Stealth skips Phase 2 entirely, so chaining and headless
+		// XSS verification have nothing to operate on — force off.
+		setIfUnset("chain", &cfg.Chain, false)
+		setIfUnset("headless", &cfg.Headless, false)
 	case "polite":
 		if cfg.Threads == 50 {
 			cfg.Threads = 15
@@ -691,6 +726,11 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		// Polite minimizes data side-effects; emails off by default
 		// to reduce PII collection on shared-staging engagements.
 		cfg.EmailHarvest = false
+		// Polite is a conservative-rate posture; chaining extends
+		// the request budget and headless adds a real browser cost,
+		// so keep both off.
+		setIfUnset("chain", &cfg.Chain, false)
+		setIfUnset("headless", &cfg.Headless, false)
 	case "normal", "balanced":
 		if cfg.Threads == 50 {
 			cfg.Threads = 50
@@ -706,6 +746,8 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		}
 		cfg.FollowRedirects = true
 		cfg.EmailHarvest = true
+		setIfUnset("chain", &cfg.Chain, false)
+		setIfUnset("headless", &cfg.Headless, false)
 	case "aggressive":
 		if cfg.Threads == 50 {
 			cfg.Threads = 150
@@ -722,15 +764,21 @@ func applyProfileDefaults(cfg *RuntimeConfig) {
 		cfg.FollowRedirects = true
 		cfg.Searchsploit = true
 		cfg.EmailHarvest = true
+		// Aggressive is for disposable / authorized targets where
+		// thoroughness beats cost. Turn on chained follow-up scans
+		// and headless-browser XSS verification by default; explicit
+		// user flags still win.
+		setIfUnset("chain", &cfg.Chain, true)
+		setIfUnset("headless", &cfg.Headless, true)
 	// ---- legacy name: `safe` now aliases to stealth ----
 	case "safe":
 		cfg.Profile = "stealth"
-		applyProfileDefaults(cfg) // re-dispatch
+		applyProfileDefaults(cfg, explicitlySet) // re-dispatch
 		return
 	default:
 		// Unknown profile falls back to normal.
 		cfg.Profile = "normal"
-		applyProfileDefaults(cfg) // re-dispatch
+		applyProfileDefaults(cfg, explicitlySet) // re-dispatch
 		return
 	}
 }

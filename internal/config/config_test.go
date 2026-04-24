@@ -317,6 +317,85 @@ func TestParseArgs_AuthCookieFoldsIntoHeaders(t *testing.T) {
 	}
 }
 
+func TestProfile_AggressiveEnablesChainAndHeadless(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--target", "http://example.com", "-A"})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if !cfg.Chain {
+		t.Fatalf("-A should enable Chain by default")
+	}
+	if !cfg.Headless {
+		t.Fatalf("-A should enable Headless by default")
+	}
+}
+
+func TestProfile_AggressiveRespectsExplicitFalse(t *testing.T) {
+	// User opts out: -A -chain=false -headless=false should stay off.
+	cfg, err := ParseArgs([]string{
+		"--target", "http://example.com",
+		"-A", "-chain=false", "-headless=false",
+	})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if cfg.Chain {
+		t.Fatalf("explicit --chain=false should win over profile default")
+	}
+	if cfg.Headless {
+		t.Fatalf("explicit --headless=false should win over profile default")
+	}
+}
+
+func TestProfile_NormalLeavesChainAndHeadlessOff(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--target", "http://example.com", "-N"})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if cfg.Chain || cfg.Headless {
+		t.Fatalf("normal profile should leave Chain/Headless off, got chain=%v headless=%v", cfg.Chain, cfg.Headless)
+	}
+}
+
+func TestProfile_PoliteAndStealthLeaveChainAndHeadlessOff(t *testing.T) {
+	for _, flag := range []string{"-P", "-X"} {
+		cfg, err := ParseArgs([]string{"--target", "http://example.com", flag})
+		if err != nil {
+			t.Fatalf("ParseArgs %s: %v", flag, err)
+		}
+		if cfg.Chain || cfg.Headless {
+			t.Fatalf("%s should leave Chain/Headless off, got chain=%v headless=%v", flag, cfg.Chain, cfg.Headless)
+		}
+	}
+}
+
+func TestProfile_NormalCanOptIntoChain(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--target", "http://example.com", "-N", "--chain"})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if !cfg.Chain {
+		t.Fatalf("--chain under normal should enable it")
+	}
+}
+
+func TestParseArgs_ChainFlag(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--target", "http://example.com"})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if cfg.Chain {
+		t.Fatalf("Chain should default off")
+	}
+	cfg, err = ParseArgs([]string{"--target", "http://example.com", "--chain"})
+	if err != nil {
+		t.Fatalf("ParseArgs: %v", err)
+	}
+	if !cfg.Chain {
+		t.Fatalf("--chain should enable Chain")
+	}
+}
+
 func TestParseArgs_HeadlessFlag(t *testing.T) {
 	cfg, err := ParseArgs([]string{"--target", "http://example.com"})
 	if err != nil {
