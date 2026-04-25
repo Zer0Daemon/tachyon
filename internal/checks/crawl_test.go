@@ -408,6 +408,86 @@ func TestCrawl_BFSMultiHop(t *testing.T) {
 	}
 }
 
+// TestCrawl_JSMining_InlineAndBundle covers the end-to-end wiring of
+// the jsmine package through CrawlSeeds.RunSeeds. The page exposes one
+// inline fetch() and links to a same-origin bundle that holds an axios
+// call + an object-literal param list. After RunSeeds completes both
+// URLs should appear in MinedURLs and the param names should land in
+// MinedParams.
+func TestCrawl_JSMining_InlineAndBundle(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><head>
+			<script src="/static/app.js"></script>
+			<script>
+				fetch("/api/inline-only");
+			</script>
+		</head><body>page</body></html>`)
+	})
+	mux.HandleFunc("/static/app.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		fmt.Fprint(w, `
+			axios.post("/api/from-bundle");
+			var body = { id: 1, debug: true, isAdmin: false };
+		`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &CrawlSeeds{MaxDepth: 2, MaxPages: 50, JSMining: true}
+	client, err := httpx.New(httpx.Options{})
+	if err != nil {
+		t.Fatalf("httpx.New: %v", err)
+	}
+	if _, _, err := c.RunSeeds(context.Background(), client, []engine.Endpoint{{URL: srv.URL + "/"}}); err != nil {
+		t.Fatalf("RunSeeds: %v", err)
+	}
+
+	for _, want := range []string{srv.URL + "/api/inline-only", srv.URL + "/api/from-bundle"} {
+		if _, ok := c.MinedURLs[want]; !ok {
+			t.Errorf("expected mined URL %s, MinedURLs=%v", want, c.MinedURLs)
+		}
+	}
+	wantParams := map[string]bool{"id": false, "debug": false, "isAdmin": false}
+	for _, p := range c.MinedParams {
+		if _, ok := wantParams[p]; ok {
+			wantParams[p] = true
+		}
+	}
+	for k, seen := range wantParams {
+		if !seen {
+			t.Errorf("expected param %q in MinedParams=%v", k, c.MinedParams)
+		}
+	}
+}
+
+// TestCrawl_JSMining_DisabledByDefault confirms JSMining stays off
+// unless explicitly enabled — the same HTML/JS that produces hits in
+// the test above must yield empty MinedURLs/MinedParams when JSMining
+// is false.
+func TestCrawl_JSMining_DisabledByDefault(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><script>fetch("/api/users");</script></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := &CrawlSeeds{MaxDepth: 1, MaxPages: 5} // JSMining left as zero-value (false)
+	client, err := httpx.New(httpx.Options{})
+	if err != nil {
+		t.Fatalf("httpx.New: %v", err)
+	}
+	if _, _, err := c.RunSeeds(context.Background(), client, []engine.Endpoint{{URL: srv.URL + "/"}}); err != nil {
+		t.Fatalf("RunSeeds: %v", err)
+	}
+	if len(c.MinedURLs) != 0 || len(c.MinedParams) != 0 {
+		t.Errorf("JSMining off: expected empty mined sets, got URLs=%v params=%v", c.MinedURLs, c.MinedParams)
+	}
+}
+
 // TestCrawl_SharedQueueAcrossSeeds ensures links extracted on a page
 // reached from one seed are globally enqueued — not isolated to the
 // subtree that seed started.

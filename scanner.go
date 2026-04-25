@@ -203,6 +203,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         hostChecks = filterChecksByPluginSelection(hostChecks, cfg.Plugins)
         crawler := checks.NewCrawlSeedsWithLevel(crawlLevel)
         crawler.EmailHarvest = cfg.EmailHarvest
+        crawler.JSMining = cfg.JSMining
         crawler.Verbose = cfg.Verbose
         crawlChecks := filterChecksByPluginSelection(
                 []engine.Check{crawler},
@@ -222,6 +223,7 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         // set, so the base URL and wordlist hits are crawled equally and
         // links extracted on any page feed a global queue — instead of
         // one isolated BFS per seed that only explores its own subtree.
+        jsMinedURLs := map[string]struct{}{}
         if len(crawlChecks) > 0 {
                 crawlFindings, crawlDiscovered, _ := crawler.RunSeeds(ctx, client, crawlSeeds)
                 results.Findings = append(results.Findings, crawlFindings...)
@@ -230,6 +232,26 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                                 continue
                         }
                         store.Add(ep.URL)
+                }
+                // JS-mining surfaces extra parameter names (object-literal
+                // keys) and a set of URLs that were only discoverable via
+                // mining. The names are merged into the global fuzz set
+                // before Phase 2 runs (single-threaded gate, so the slice
+                // append is safe). The URL set is forwarded so Phase 2
+                // findings on mined endpoints get a "source=js-mining" tag.
+                if cfg.JSMining {
+                        if len(crawler.MinedParams) > 0 {
+                                types.GlobalParameters = mergeUnique(types.GlobalParameters, crawler.MinedParams)
+                                if cfg.Verbose {
+                                        log.Printf("JS mining: merged %d parameter name%s into fuzz set", len(crawler.MinedParams), plural(len(crawler.MinedParams)))
+                                }
+                        }
+                        for u := range crawler.MinedURLs {
+                                jsMinedURLs[u] = struct{}{}
+                        }
+                        if cfg.Verbose && len(jsMinedURLs) > 0 {
+                                log.Printf("JS mining: %d endpoint%s discovered exclusively via JS", len(jsMinedURLs), plural(len(jsMinedURLs)))
+                        }
                 }
         }
         for _, extra := range buildCompatSeedEndpoints(cfg) {
@@ -377,6 +399,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         if len(mutatedURLs) > 0 {
                 tagMutationFindings(phase2.Findings, mutatedURLs)
         }
+        if len(jsMinedURLs) > 0 {
+                tagSourceFindings(phase2.Findings, jsMinedURLs, "source=js-mining")
+        }
         results.Findings = append(results.Findings, phase2.Findings...)
 
         // --- PHASE 2.5: ATTACK CHAINING FOLLOW-UP ---
@@ -507,6 +532,9 @@ func enabledFeaturesList(cfg config.RuntimeConfig) []string {
         }
         if cfg.Headless {
                 f = append(f, "headless")
+        }
+        if cfg.JSMining {
+                f = append(f, "js-mining")
         }
         if cfg.OOB {
                 f = append(f, "oob")
@@ -1923,32 +1951,66 @@ func tagChainFindings(batch []types.Finding, targets []chain.Target) {
 }
 
 func tagMutationFindings(findings []types.Finding, mutatedURLs map[string]struct{}) {
-        if len(mutatedURLs) == 0 {
+        tagSourceFindings(findings, mutatedURLs, "source=mutation")
+}
+
+// tagSourceFindings annotates each finding whose request URL (or first
+// evidence URL) appears in the supplied set, appending tag to its
+// Verification.Method field. Idempotent: if the tag is already present
+// the finding is left alone, so callers can stack source attributions
+// (e.g. mutation + js-mining) safely on the same finding.
+func tagSourceFindings(findings []types.Finding, urls map[string]struct{}, tag string) {
+        if len(urls) == 0 || tag == "" {
                 return
         }
         for i := range findings {
-                url := strings.TrimSpace(findings[i].Request.URL)
-                if url == "" {
+                u := strings.TrimSpace(findings[i].Request.URL)
+                if u == "" {
                         for _, ev := range findings[i].Evidence {
                                 if strings.TrimSpace(ev.URL) != "" {
-                                        url = strings.TrimSpace(ev.URL)
+                                        u = strings.TrimSpace(ev.URL)
                                         break
                                 }
                         }
                 }
-                if url == "" {
+                if u == "" {
                         continue
                 }
-                if _, ok := mutatedURLs[url]; !ok {
+                if _, ok := urls[u]; !ok {
                         continue
                 }
                 m := strings.TrimSpace(findings[i].Verification.Method)
-                if m == "" {
-                        findings[i].Verification.Method = "source=mutation"
-                } else if !strings.Contains(m, "source=mutation") {
-                        findings[i].Verification.Method = m + " · source=mutation"
+                switch {
+                case m == "":
+                        findings[i].Verification.Method = tag
+                case strings.Contains(m, tag):
+                        // already tagged
+                default:
+                        findings[i].Verification.Method = m + " · " + tag
                 }
         }
+}
+
+// mergeUnique returns dst with every name in extra appended exactly
+// once, preserving insertion order. Used to fold JS-mined param names
+// into types.GlobalParameters before Phase 2 begins.
+func mergeUnique(dst []string, extra []string) []string {
+        seen := make(map[string]struct{}, len(dst)+len(extra))
+        for _, s := range dst {
+                seen[s] = struct{}{}
+        }
+        for _, s := range extra {
+                s = strings.TrimSpace(s)
+                if s == "" {
+                        continue
+                }
+                if _, ok := seen[s]; ok {
+                        continue
+                }
+                seen[s] = struct{}{}
+                dst = append(dst, s)
+        }
+        return dst
 }
 
 func buildCompatSeedEndpoints(cfg config.RuntimeConfig) []string {

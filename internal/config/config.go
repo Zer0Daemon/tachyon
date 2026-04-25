@@ -176,6 +176,14 @@ type RuntimeConfig struct {
 	// extends the request budget by up to ~30%.
 	Chain bool
 
+	// JSMining enables endpoint + parameter extraction from inline
+	// <script> blocks and same-origin JS bundles already fetched by
+	// the crawler. Discovered URLs are added to the endpoint set
+	// (tagged source=js-mining) and discovered parameter names are
+	// merged into types.GlobalParameters so the existing fuzzers
+	// pick them up. Off by default — see internal/jsmine.
+	JSMining bool
+
 	// RetryDelay is the base delay for exponential backoff between
 	// retries; actual wait is `base * 2^attempt ± 25% jitter`.
 	RetryDelay time.Duration
@@ -312,6 +320,11 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	// default because it extends the request budget; --chain does
 	// not imply --mutate or --headless.
 	fs.BoolVar(&cfg.Chain, "chain", false, "")
+
+	// --js-mining enables endpoint + parameter extraction from JS
+	// the crawler already fetched. Off by default to keep stealth /
+	// polite postures unchanged.
+	fs.BoolVar(&cfg.JSMining, "js-mining", false, "")
 
 	// Legacy compatibility aliases/options
 	fs.BoolVar(&cfg.ShowHelp, "Help", false, "")

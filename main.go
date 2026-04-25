@@ -299,6 +299,18 @@ Detection Extensions:
                            browser cost. Max 3 browser runs per endpoint,
                            prioritised by context (script > attribute >
                            text).
+  --js-mining              Mine inline <script> blocks and same-origin
+                           JS bundles already fetched by the crawler for
+                           hidden endpoints (fetch / axios / XHR /
+                           string-literal API paths) and parameter names
+                           (object-literal keys). Discovered URLs are
+                           added to the attack surface and tagged
+                           "source=js-mining"; mined parameter names are
+                           merged into the global fuzz set so existing
+                           checks pick them up. Bounded per page (max 10
+                           JS files, max 50 endpoints, 1MB file size) and
+                           skips well-known library bundles
+                           (react/vue/jquery/vendor/...). Off by default.
   --chain                  Enable attack-chaining follow-up phase. After
                            Phase 2, high-confidence findings (SSRF S-003 /
                            SS-001, open redirect R-001, traversal T-001)
@@ -449,6 +461,9 @@ func startupFeatureSummary(cfg config.RuntimeConfig) string {
         }
         if cfg.Headless {
                 parts = append(parts, "headless")
+        }
+        if cfg.JSMining {
+                parts = append(parts, "js-mining")
         }
         if cfg.OOB {
                 parts = append(parts, "oob")

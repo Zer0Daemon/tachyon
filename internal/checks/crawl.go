@@ -14,6 +14,7 @@ import (
 
 	"github.com/Zer0Daemon/tachyon/internal/engine"
 	"github.com/Zer0Daemon/tachyon/internal/httpx"
+	"github.com/Zer0Daemon/tachyon/internal/jsmine"
 	"github.com/Zer0Daemon/tachyon/types"
 )
 
@@ -28,9 +29,30 @@ type CrawlSeeds struct {
 	// over already-fetched HTML/JS bundles. Off by default so existing
 	// callers get the original crawler behavior.
 	EmailHarvest bool
+	// JSMining enables endpoint + parameter mining from inline
+	// <script> blocks and same-origin JS bundles. Discovered URLs
+	// are added to the endpoint set; parameter names are seeded into
+	// types.GlobalParameters so the existing mutation system picks
+	// them up. Off by default. See internal/jsmine.
+	JSMining bool
 	// Verbose emits per-page visit, extract, and enqueue events via
 	// log.Printf. Off by default to keep the scanner output quiet.
 	Verbose bool
+
+	// MinedURLs is populated during RunSeeds when JSMining is on.
+	// Holds the set of endpoints discovered exclusively through JS
+	// mining (not via HTML link extraction). The scanner reads this
+	// after RunSeeds returns and tags downstream findings on these
+	// URLs with "source=js-mining".
+	MinedURLs map[string]struct{}
+
+	// MinedParams is populated during RunSeeds when JSMining is on.
+	// Holds standalone parameter names harvested from JS object
+	// literals — names that didn't appear inside a URL but are
+	// likely request parameters. The scanner appends these to
+	// types.GlobalParameters before Phase 2 so existing fuzzers
+	// pick them up.
+	MinedParams []string
 }
 
 func NewCrawlSeeds() *CrawlSeeds {
@@ -98,6 +120,10 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 
 	discovered := make([]engine.Endpoint, 0, 128)
 	scripts := make([]string, 0, 32)
+	// scriptOrigin tracks which page first introduced a given external
+	// JS URL. Used by the JS-mining pass to enforce the per-page cap
+	// (jsmine.MaxJSFilesPerPage) on how many bundles we fetch + scan.
+	scriptOrigin := map[string]string{}
 	seenEndpoints := map[string]struct{}{}
 	addEndpoint := func(u *url.URL) {
 		if u == nil || !sameHost(base, u) {
@@ -114,6 +140,53 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 		discovered = append(discovered, engine.Endpoint{URL: s})
 		if c.Verbose {
 			log.Printf("Crawl:   extract %s", s)
+		}
+	}
+
+	// JS mining state. Only populated when c.JSMining is on. Tracks
+	// which URLs came in via mining (so the scanner can tag findings
+	// with source=js-mining), the per-page count of fetched JS files
+	// (capped at jsmine.MaxJSFilesPerPage), and the per-page count of
+	// mined endpoints (capped at jsmine.MaxEndpointsPerPage).
+	minedURLs := map[string]struct{}{}
+	minedParams := map[string]struct{}{}
+	jsFilesScanned := map[string]int{}    // page URL -> JS files mined
+	mineResult := func(res jsmine.Result, sourcePage string) {
+		added := 0
+		for _, ep := range res.Endpoints {
+			if added >= jsmine.MaxEndpointsPerPage {
+				break
+			}
+			u, err := url.Parse(ep.URL)
+			if err != nil || u == nil {
+				continue
+			}
+			if !sameHost(base, u) {
+				continue
+			}
+			n := normalizeURL(u)
+			if n == "" {
+				continue
+			}
+			// Mark as mined regardless of whether addEndpoint
+			// dedupes it — the existing endpointLike regex pass
+			// also walks JS bodies, so most URLs are already in
+			// seenEndpoints by the time we get here. We still
+			// want them tagged with source=js-mining downstream.
+			addEndpoint(u)
+			if _, already := minedURLs[n]; !already {
+				minedURLs[n] = struct{}{}
+				added++
+				if c.Verbose {
+					log.Printf("Crawl:   js-mine %s (from %s)", n, sourcePage)
+				}
+			}
+		}
+		for _, p := range res.Params {
+			if _, ok := minedParams[p]; ok {
+				continue
+			}
+			minedParams[p] = struct{}{}
 		}
 	}
 
@@ -245,7 +318,11 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			resolved.Fragment = ""
 			addEndpoint(resolved)
 			if l.kind == "src" && looksLikeJS(resolved.Path) {
-				scripts = append(scripts, normalizeURL(resolved))
+				js := normalizeURL(resolved)
+				scripts = append(scripts, js)
+				if _, ok := scriptOrigin[js]; !ok {
+					scriptOrigin[js] = item.u
+				}
 			}
 			// Only follow href-style links for crawl expansion, and
 			// only when they stay on the same host. src attributes
@@ -292,10 +369,40 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			}
 			addEndpoint(pageBase.ResolveReference(rel))
 		}
+
+		// JS mining: inline <script> blocks on this page. External
+		// JS files are mined separately below alongside the existing
+		// endpoint-regex pass so we don't fetch each script twice.
+		if c.JSMining {
+			for _, scriptBody := range jsmine.ExtractInlineScripts(body) {
+				res := jsmine.Mine(scriptBody, jsmine.Options{PageURL: pageBase})
+				mineResult(res, item.u)
+			}
+		}
 	}
 
-	// JS bundle endpoint extraction.
+	// JS bundle endpoint extraction. When --js-mining is on we also
+	// run the structured jsmine extractor over each bundle (capped
+	// per-page and skipping known library URLs / oversized files).
 	for _, jsURL := range scripts {
+		// Per-page cap on JS files we'll scan for mining purposes.
+		// The endpoint-regex pass is cheap enough that we let it run
+		// over every script; only the heavier mining is capped.
+		page := scriptOrigin[jsURL]
+		mineThis := c.JSMining
+		if mineThis && jsmine.SkipScriptURL(jsURL) {
+			mineThis = false
+			if c.Verbose {
+				log.Printf("Crawl:   js-mine skip %s (library)", jsURL)
+			}
+		}
+		if mineThis && page != "" && jsFilesScanned[page] >= jsmine.MaxJSFilesPerPage {
+			mineThis = false
+			if c.Verbose {
+				log.Printf("Crawl:   js-mine skip %s (per-page cap reached for %s)", jsURL, page)
+			}
+		}
+
 		rsp, err := client.Get(ctx, jsURL)
 		if err != nil || len(rsp.Body) == 0 {
 			continue
@@ -308,6 +415,24 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 				continue
 			}
 			addEndpoint(base.ResolveReference(rel))
+		}
+
+		if mineThis {
+			if len(rsp.Body) > jsmine.MaxJSBytes {
+				if c.Verbose {
+					log.Printf("Crawl:   js-mine skip %s (size %d > %d)", jsURL, len(rsp.Body), jsmine.MaxJSBytes)
+				}
+			} else {
+				scriptBase, err := url.Parse(jsURL)
+				if err != nil || scriptBase == nil {
+					scriptBase = base
+				}
+				res := jsmine.Mine(body, jsmine.Options{PageURL: scriptBase})
+				mineResult(res, jsURL)
+				if page != "" {
+					jsFilesScanned[page]++
+				}
+			}
 		}
 	}
 
@@ -388,6 +513,51 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			Verification:    types.Verification{Status: "verified", Confidence: 1.0, Method: "regex-scrape"},
 			Evidence:        evidence,
 		})
+	}
+
+	// Publish JS-mining state to public fields so the scanner can
+	// (a) tag downstream vuln findings on mined URLs with
+	// source=js-mining, and (b) merge mined param names into
+	// types.GlobalParameters before Phase 2.
+	if c.JSMining {
+		c.MinedURLs = minedURLs
+		if len(minedParams) > 0 {
+			c.MinedParams = make([]string, 0, len(minedParams))
+			for p := range minedParams {
+				c.MinedParams = append(c.MinedParams, p)
+			}
+			sort.Strings(c.MinedParams)
+		}
+		if len(minedURLs) > 0 || len(c.MinedParams) > 0 {
+			urls := make([]string, 0, len(minedURLs))
+			for u := range minedURLs {
+				urls = append(urls, u)
+			}
+			sort.Strings(urls)
+			ev := make([]types.Evidence, 0, len(urls)+1)
+			for _, u := range urls {
+				ev = append(ev, types.Evidence{URL: u, Notes: "endpoint mined from JS"})
+			}
+			if len(c.MinedParams) > 0 {
+				ev = append(ev, types.Evidence{
+					Title:   "params",
+					Snippet: strings.Join(c.MinedParams, ", "),
+					Notes:   fmt.Sprintf("%d parameter name%s harvested from JS object literals", len(c.MinedParams), pluralS(len(c.MinedParams))),
+				})
+			}
+			findings = append(findings, types.Finding{
+				VulnerabilityID: "C-004",
+				Severity:        "INFO",
+				Description: fmt.Sprintf(
+					"JS mining extracted %d endpoint%s and %d parameter name%s",
+					len(urls), pluralS(len(urls)),
+					len(c.MinedParams), pluralS(len(c.MinedParams)),
+				),
+				Request:      types.ScanRequest{URL: seeds[0].URL, Method: http.MethodGet},
+				Verification: types.Verification{Status: "verified", Confidence: 1.0, Method: "source=js-mining"},
+				Evidence:     ev,
+			})
+		}
 	}
 
 	if len(findings) == 0 && len(discovered) == 0 {
