@@ -369,6 +369,20 @@ Login (Auto-Auth):
                               Content-Type: application/json. Mutually
                               exclusive with --login-data.
                               Example: --login-json '{"email":"{{user}}","password":"{{pass}}"}'
+  --login-csrf                Auto-detect CSRF tokens by performing ONE GET
+                              against --login-url before each login POST and
+                              harvesting <input type="hidden"> fields. Hidden
+                              inputs are merged into the form body (or, in
+                              JSON mode, injected only where matching keys
+                              exist). Cookies set during the GET are preserved
+                              via the shared jar. Default: on. Pass
+                              --login-csrf=false to disable. If the GET fails
+                              or yields no hidden inputs, login proceeds
+                              without a token (no retry loop).
+  --login-csrf-field <name>   Override CSRF auto-detect to use a single named
+                              hidden input (e.g. authenticity_token). Useful
+                              when the form contains many hidden fields and
+                              only one is the actual CSRF token.
   --relogin-every <n>         Proactively re-authenticate every N requests.
                               0 = reactive only (re-auth on 401/403/redirect).
 

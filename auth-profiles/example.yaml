@@ -1,3 +1,10 @@
+# Static auth profile — these values seed the scanner's outbound
+# requests with pre-existing session state (Cookie / Bearer / custom
+# headers). For interactive form-login flows that mint a session at
+# scan-start, use the --login-* CLI flags instead. CSRF-aware login
+# (pre-fetch hidden inputs from --login-url) is on by default; toggle
+# with --login-csrf / --login-csrf-field.
+
 headers:
   - "Accept: application/json"
 cookie: "PHPSESSID=replace_me; security=low"

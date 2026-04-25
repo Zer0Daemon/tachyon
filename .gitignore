@@ -53,6 +53,16 @@ __pycache__/
 .env.*
 !.env.example
 
+# ── Auth profiles & login credentials (keep example.yaml only) ───────────────
+auth-profiles/*.yaml
+auth-profiles/*.yml
+auth-profiles/*.json
+!auth-profiles/example.yaml
+*.cookies
+cookies.txt
+login-*.yaml
+login-*.json
+
 # ── Archives ──────────────────────────────────────────────────────────────────
 *.zip
 *.tar

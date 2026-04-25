@@ -1454,6 +1454,8 @@ func buildLoginConfig(cfg config.RuntimeConfig) *httpx.LoginConfig {
                 Password:  cfg.LoginPass,
                 UserField: cfg.LoginUserField,
                 PassField: cfg.LoginPassField,
+                CSRF:      cfg.LoginCSRF,
+                CSRFField: strings.TrimSpace(cfg.LoginCSRFField),
         }
         switch {
         case strings.TrimSpace(cfg.LoginJSON) != "":

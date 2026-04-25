@@ -124,6 +124,20 @@ type RuntimeConfig struct {
 	// application/json. Mutually exclusive with LoginData.
 	LoginJSON string
 
+	// LoginCSRF toggles the CSRF-aware pre-login fetch. When true
+	// (default), the reauthenticator performs ONE GET to LoginURL
+	// before each login POST, harvests hidden form inputs, and
+	// merges them into the body (form mode) or injects matching
+	// keys (json mode). Cookies set by that GET are preserved via
+	// the shared jar. Failure / no hidden inputs falls back to the
+	// vanilla login. Set to false to skip the pre-fetch entirely.
+	LoginCSRF bool
+
+	// LoginCSRFField narrows the CSRF harvest to a single named
+	// hidden input — useful when a form contains many hidden fields
+	// and only one is the actual token. Empty means "use them all".
+	LoginCSRFField string
+
 	// AuthCookies accumulates --auth-cookie entries, each of the form
 	// "name=value". At config-finalization time they're concatenated
 	// with "; " and appended to the outbound Cookie header so
@@ -237,6 +251,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 		AskMode:      "yes",
 		Retries:      2,
 		RetryDelay:   500 * time.Millisecond,
+		LoginCSRF:    true,
 	}
 
 	fs := flag.NewFlagSet("tachyon", flag.ContinueOnError)
@@ -297,6 +312,8 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.Int64Var(&cfg.ReloginEvery, "relogin-every", 0, "")
 	fs.StringVar(&cfg.LoginData, "login-data", "", "")
 	fs.StringVar(&cfg.LoginJSON, "login-json", "", "")
+	fs.BoolVar(&cfg.LoginCSRF, "login-csrf", cfg.LoginCSRF, "")
+	fs.StringVar(&cfg.LoginCSRFField, "login-csrf-field", "", "")
 
 	// --auth-cookie is a repeatable convenience flag for seeding the
 	// jar with specific "name=value" cookies without hand-crafting a

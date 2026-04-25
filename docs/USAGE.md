@@ -726,6 +726,37 @@ tachyon --target https://example.com \
 
 ---
 
+### `--login-csrf` / `--login-csrf-field <name>`
+
+**What it does:** Adds CSRF-aware login. When enabled (default), Tachyon performs **one** GET against `--login-url` before each login POST, parses the response HTML for `<input type="hidden" name=… value=…>`, and merges those fields into the login body. Cookies set during that GET are kept via the shared cookie jar, so server-side `SESSION ↔ csrf_token` bindings survive into the POST.
+
+- **Form mode:** every hidden input is sent back (forms commonly require all of them).
+- **JSON mode:** only hidden inputs whose name matches an existing key in your `--login-json` template are injected — surplus DOM-only fields are ignored.
+- **Override:** `--login-csrf-field <name>` narrows the harvest to a single named hidden input. Use this when the form has many hidden fields and only one is the actual CSRF token.
+- **Fallback:** if the GET fails or the page exposes no hidden inputs, login proceeds without a token. There is no retry loop, and the pre-fetch happens at most once per auth cycle.
+- **Disable:** pass `--login-csrf=false` to skip the pre-fetch entirely.
+
+```bash
+# Auto-detect (default): grabs csrf_token, form_id, etc.
+tachyon --target https://example.com \
+  --login-url https://example.com/login \
+  --login-user admin --login-pass secret
+
+# Pin the token field name (Rails style)
+tachyon --target https://example.com \
+  --login-url https://example.com/users/sign_in \
+  --login-user admin --login-pass secret \
+  --login-csrf-field authenticity_token
+
+# Disable for APIs that don't issue CSRF tokens
+tachyon --target https://api.example.com \
+  --login-url https://api.example.com/auth/token \
+  --login-user admin --login-pass secret \
+  --login-csrf=false
+```
+
+---
+
 ### `--relogin-every <n>`
 
 **What it does:** Forces a proactive re-authentication every N requests, regardless of whether the session has expired. Default is `0` (reactive — only re-auth on 401 or redirect to login URL). Setting this to a low number (e.g., `50`) is useful when the application has very short session TTLs.

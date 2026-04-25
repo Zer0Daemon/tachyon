@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"golang.org/x/net/html"
 )
 
 // LoginConfig drives the login / re-auth flow. When supplied to
@@ -32,6 +34,18 @@ import (
 // substitution is context-aware (form URL-encoded for BodyType="form",
 // JSON-escaped for BodyType="json"), so callers can drop raw creds
 // into the template string safely.
+//
+// CSRF, when true, instructs the reauthenticator to perform a single
+// GET against URL before each login POST and harvest <input type=hidden>
+// fields from the returned HTML. The harvested fields are merged into
+// the login body (all of them, in form mode; only those matching keys
+// already present, in JSON mode). Cookies set during the GET are
+// preserved via the shared jar. CSRFField, if non-empty, narrows the
+// harvest to a single named field — useful when the form contains many
+// hidden inputs and only one is the actual CSRF token. If the GET fails
+// or yields no hidden inputs, the login proceeds without a token
+// (fallback). The pre-login fetch happens at most once per login call —
+// no retry loop on failure.
 type LoginConfig struct {
 	URL          string
 	Username     string
@@ -41,6 +55,8 @@ type LoginConfig struct {
 	Extra        map[string]string
 	BodyType     string
 	BodyTemplate string
+	CSRF         bool
+	CSRFField    string
 }
 
 // reauthenticator owns re-login state for a single httpx.Client.
@@ -146,8 +162,18 @@ func (r *reauthenticator) ensureFresh(ctx context.Context, observedGen uint64) e
 // can scrape JWTs / bearer tokens out of them. The body is bounded
 // (64 KiB) — plenty for a login handler, small enough that a
 // pathological 1 GB HTML response doesn't pin memory on every re-auth.
+//
+// When CSRF is enabled, a single GET against loginURL precedes the POST.
+// Hidden inputs harvested from the HTML response are merged into the
+// body. Failure of the GET (or absence of hidden inputs) is non-fatal —
+// the login proceeds with the unaugmented body so misconfiguration
+// can't deadlock auth.
 func (r *reauthenticator) performLogin(ctx context.Context) ([]byte, http.Header, error) {
-	body, contentType := r.buildLoginBody()
+	var csrfTokens map[string]string
+	if r.cfg.CSRF {
+		csrfTokens = r.fetchCSRFTokens(ctx)
+	}
+	body, contentType := r.buildLoginBody(csrfTokens)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.loginURL.String(), strings.NewReader(body))
 	if err != nil {
 		return nil, nil, err
@@ -172,7 +198,20 @@ func (r *reauthenticator) performLogin(ctx context.Context) ([]byte, http.Header
 // corresponding Content-Type header value based on the configured
 // BodyType + BodyTemplate. The caller must pass the result as-is to
 // the HTTP request.
-func (r *reauthenticator) buildLoginBody() (string, string) {
+//
+// csrfTokens, when non-nil, holds hidden form inputs harvested from a
+// pre-login GET. They are merged into the body per BodyType:
+//
+//   - form mode: every hidden input is added (forms often want all of
+//     them echoed back, not just the CSRF token itself).
+//   - json mode: only inputs whose name matches an existing key in the
+//     JSON body are injected; other hidden inputs are ignored because
+//     the API likely doesn't expect them.
+//
+// When CSRFField is set, only the input with that exact name is used.
+// Manually-supplied Extra / BodyTemplate values take precedence — a
+// caller pinning a specific value wins over what the page rendered.
+func (r *reauthenticator) buildLoginBody(csrfTokens map[string]string) (string, string) {
 	user := r.cfg.Username
 	pass := r.cfg.Password
 
@@ -183,7 +222,8 @@ func (r *reauthenticator) buildLoginBody() (string, string) {
 	switch bodyType {
 	case "json":
 		if hasTemplate {
-			return interpolateJSONTemplate(template, user, pass), "application/json"
+			out := interpolateJSONTemplate(template, user, pass)
+			return injectCSRFIntoJSON(out, csrfTokens), "application/json"
 		}
 		payload := map[string]string{
 			r.cfg.UserField: user,
@@ -192,21 +232,193 @@ func (r *reauthenticator) buildLoginBody() (string, string) {
 		for k, v := range r.cfg.Extra {
 			payload[k] = v
 		}
+		// JSON mode: only inject hidden fields that match a key the
+		// API already expected. Surplus DOM-only fields would just
+		// confuse a typed handler.
+		for k, v := range csrfTokens {
+			if _, ok := payload[k]; ok {
+				if _, fixed := r.cfg.Extra[k]; fixed {
+					continue
+				}
+				payload[k] = v
+			}
+		}
 		buf, _ := json.Marshal(payload)
 		return string(buf), "application/json"
 	default:
 		// Form-encoded (default).
 		if hasTemplate {
-			return interpolateFormTemplate(template, user, pass), "application/x-www-form-urlencoded"
+			out := interpolateFormTemplate(template, user, pass)
+			return appendCSRFToForm(out, csrfTokens, r.cfg.Extra), "application/x-www-form-urlencoded"
 		}
 		form := url.Values{}
 		form.Set(r.cfg.UserField, user)
 		form.Set(r.cfg.PassField, pass)
+		// Hidden inputs first so explicit Extra still wins.
+		for k, v := range csrfTokens {
+			if k == r.cfg.UserField || k == r.cfg.PassField {
+				continue
+			}
+			form.Set(k, v)
+		}
 		for k, v := range r.cfg.Extra {
 			form.Set(k, v)
 		}
 		return form.Encode(), "application/x-www-form-urlencoded"
 	}
+}
+
+// appendCSRFToForm splices CSRF/hidden inputs into a raw form-encoded
+// body. Keys already present in the template (or pinned via Extra) are
+// left alone — the user's explicit value wins over what the page
+// rendered.
+func appendCSRFToForm(body string, csrfTokens map[string]string, extra map[string]string) string {
+	if len(csrfTokens) == 0 {
+		return body
+	}
+	existing, _ := url.ParseQuery(body)
+	parts := body
+	for k, v := range csrfTokens {
+		if _, ok := existing[k]; ok {
+			continue
+		}
+		if _, ok := extra[k]; ok {
+			continue
+		}
+		if parts != "" {
+			parts += "&"
+		}
+		parts += url.QueryEscape(k) + "=" + url.QueryEscape(v)
+	}
+	return parts
+}
+
+// injectCSRFIntoJSON walks the keys present in a JSON body string and
+// replaces any whose name matches a CSRF/hidden field. Keys absent
+// from the body are skipped — see the JSON-mode rule in buildLoginBody.
+func injectCSRFIntoJSON(body string, csrfTokens map[string]string) string {
+	if len(csrfTokens) == 0 {
+		return body
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(body), &obj); err != nil {
+		// Template wasn't a flat JSON object — return it untouched
+		// rather than guess at the schema.
+		return body
+	}
+	mutated := false
+	for k, v := range csrfTokens {
+		if _, ok := obj[k]; !ok {
+			continue
+		}
+		obj[k] = v
+		mutated = true
+	}
+	if !mutated {
+		return body
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return string(out)
+}
+
+// fetchCSRFTokens issues a single GET to the login URL and harvests
+// every <input type="hidden"> name/value pair from the returned HTML.
+// If CSRFField is set, only the input with that name is returned.
+//
+// Failures (network error, non-2xx status, parse error, no hidden
+// fields) all degrade to "no tokens": performLogin will then send the
+// login body unaugmented. This is deliberate — a broken pre-fetch must
+// not block credential POST.
+//
+// The response body is bounded to 256 KiB so a hostile / oversized
+// login page can't pin memory on every re-auth.
+func (r *reauthenticator) fetchCSRFTokens(ctx context.Context) map[string]string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.loginURL.String(), nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+	rsp, err := r.client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer rsp.Body.Close()
+	if rsp.StatusCode >= 400 {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(rsp.Body, 256<<10))
+	if err != nil {
+		return nil
+	}
+	hidden := parseHiddenInputs(body)
+	if len(hidden) == 0 {
+		return nil
+	}
+	if name := strings.TrimSpace(r.cfg.CSRFField); name != "" {
+		v, ok := hidden[name]
+		if !ok {
+			return nil
+		}
+		return map[string]string{name: v}
+	}
+	return hidden
+}
+
+// parseHiddenInputs walks an HTML byte buffer with the streaming
+// tokenizer and extracts every <input type="hidden"> name/value pair.
+// Last-write wins on duplicate names — matches what the browser would
+// submit, since the last name=X in document order is the one in the
+// form data.
+func parseHiddenInputs(body []byte) map[string]string {
+	if len(body) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	z := html.NewTokenizer(strings.NewReader(string(body)))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			break
+		}
+		if tt != html.StartTagToken && tt != html.SelfClosingTagToken {
+			continue
+		}
+		name, hasAttr := z.TagName()
+		if !hasAttr || string(name) != "input" {
+			continue
+		}
+		var (
+			isHidden bool
+			fieldKey string
+			fieldVal string
+		)
+		for {
+			k, v, more := z.TagAttr()
+			switch strings.ToLower(string(k)) {
+			case "type":
+				if strings.EqualFold(string(v), "hidden") {
+					isHidden = true
+				}
+			case "name":
+				fieldKey = string(v)
+			case "value":
+				fieldVal = string(v)
+			}
+			if !more {
+				break
+			}
+		}
+		if isHidden && fieldKey != "" {
+			out[fieldKey] = fieldVal
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // interpolateFormTemplate substitutes {{user}}/{{pass}} in a raw form
