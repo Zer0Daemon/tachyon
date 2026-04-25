@@ -752,7 +752,7 @@ main.main-area{flex:1;padding:24px 32px 40px;max-width:1380px;width:100%;margin:
 
 /* ── Scan rows ── */
 .scan-row{
-  display:grid;grid-template-columns:1fr 90px 100px 70px 90px;
+  display:grid;grid-template-columns:1fr 90px 100px 120px 90px;
   align-items:center;gap:12px;padding:12px 0;
   border-bottom:1px solid var(--b1);
   font-size:.83rem;cursor:pointer;
@@ -762,8 +762,19 @@ main.main-area{flex:1;padding:24px 32px 40px;max-width:1380px;width:100%;margin:
 .scan-row:hover{background:rgba(0,229,184,.03);padding-left:6px;padding-right:6px}
 .scan-row .target{color:var(--t1);font-family:var(--mono);font-size:.8rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scan-row .meta{color:var(--t3);font-size:.74rem;font-family:var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.scan-row .findings-num{font-family:var(--mono);font-weight:700;color:var(--t1);text-align:center}
+.scan-row .findings-cell{display:flex;align-items:center;gap:8px;justify-content:flex-end}
+.scan-row .findings-num{font-family:var(--mono);font-weight:700;color:var(--t1);text-align:right;min-width:22px}
 .scan-row .findings-num.zero{color:var(--t3)}
+.sev-mini-bar{
+  display:inline-flex;height:7px;width:64px;border-radius:3px;overflow:hidden;
+  background:var(--s3);border:1px solid var(--b1);flex-shrink:0;
+}
+.sev-mini-bar > div{height:100%;transition:width .35s}
+.sev-mini-bar .sb-crit{background:var(--c-crit)}
+.sev-mini-bar .sb-high{background:var(--c-high)}
+.sev-mini-bar .sb-med{background:var(--c-med)}
+.sev-mini-bar .sb-low{background:var(--c-low)}
+.sev-mini-bar .sb-info{background:var(--c-info)}
 .status-pill{
   display:inline-flex;align-items:center;gap:6px;
   padding:3px 9px;border-radius:14px;
@@ -933,10 +944,14 @@ textarea{resize:vertical;min-height:78px;font-family:var(--mono);font-size:.78re
 
 .sev-bar-row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px}
 .sev-badge{
-  display:flex;align-items:center;gap:6px;
+  display:inline-flex;align-items:center;gap:6px;
   padding:5px 12px;border-radius:18px;font-size:.74rem;font-weight:700;
-  border:1px solid;
+  border:1px solid;cursor:pointer;font-family:var(--font);
+  transition:opacity .15s, transform .12s, box-shadow .15s;
 }
+.sev-badge:hover{transform:translateY(-1px)}
+.sev-badge.dimmed{opacity:.32}
+.sev-badge.active{box-shadow:0 0 0 2px currentColor;transform:translateY(-1px)}
 .sev-badge.critical{background:rgba(255,61,87,.1);border-color:rgba(255,61,87,.3);color:var(--c-crit)}
 .sev-badge.high{background:rgba(255,104,32,.1);border-color:rgba(255,104,32,.3);color:var(--c-high)}
 .sev-badge.medium{background:rgba(255,176,32,.1);border-color:rgba(255,176,32,.3);color:var(--c-med)}
@@ -955,7 +970,7 @@ textarea{resize:vertical;min-height:78px;font-family:var(--mono);font-size:.78re
 .fc-head{display:flex;align-items:center;gap:10px;padding:12px 16px;cursor:pointer;background:var(--s1);transition:background .15s}
 .fc-head:hover{background:var(--s3)}
 .fc-id{font-size:.68rem;font-family:var(--mono);color:var(--t3);min-width:54px;flex-shrink:0}
-.pill{font-size:.65rem;font-weight:800;padding:3px 8px;border-radius:4px;text-transform:uppercase;letter-spacing:.5px;min-width:72px;text-align:center;flex-shrink:0}
+.pill{font-size:.65rem;font-weight:800;padding:3px 9px;border-radius:4px;text-transform:uppercase;letter-spacing:.5px;text-align:center;flex-shrink:0;white-space:nowrap}
 .pill.critical{background:rgba(255,61,87,.18);color:var(--c-crit)}
 .pill.high{background:rgba(255,104,32,.18);color:var(--c-high)}
 .pill.medium{background:rgba(255,176,32,.18);color:var(--c-med)}
@@ -971,9 +986,17 @@ textarea{resize:vertical;min-height:78px;font-family:var(--mono);font-size:.78re
 .fv{font-size:.84rem;color:var(--t1);line-height:1.6}
 .fv code{font-family:var(--mono);color:var(--a2);font-size:.8rem;background:var(--s1);padding:1px 6px;border-radius:4px}
 .ev-block{margin-top:8px;background:var(--s1);border:1px solid var(--b1);border-radius:7px;padding:11px 13px}
-.ev-meta{font-size:.75rem;color:var(--t3);margin-bottom:7px;word-break:break-all;display:flex;flex-wrap:wrap;gap:8px}
+.ev-title{font-size:.86rem;color:var(--t1);font-weight:600;font-family:var(--mono);margin-bottom:7px;word-break:break-all}
+.ev-meta{font-size:.75rem;color:var(--t3);margin-bottom:0;word-break:break-all;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.ev-meta:not(:last-child){margin-bottom:7px}
 .ev-url{color:var(--a2);font-family:var(--mono);font-size:.76rem}
 .ev-tag{background:var(--s3);border:1px solid var(--b1);border-radius:4px;padding:1px 6px;font-size:.7rem;color:var(--t3)}
+.ev-step{
+  background:rgba(0,229,184,.1);border:1px solid rgba(0,229,184,.25);
+  color:var(--a1);border-radius:4px;padding:1px 7px;
+  font-size:.66rem;font-weight:700;text-transform:uppercase;letter-spacing:.4px;
+  font-family:var(--mono);
+}
 pre.snip{
   background:var(--bg);border:1px solid var(--b1);border-radius:6px;
   padding:10px 12px;font-size:.74rem;font-family:var(--mono);
@@ -986,6 +1009,41 @@ pre.snip{
   background:rgba(0,229,184,.08);color:var(--a1);
   border:1px solid rgba(0,229,184,.2);font-weight:600;
 }
+
+/* CVSS badge */
+.cvss-badge{
+  display:inline-flex;align-items:center;font-size:.72rem;font-weight:700;
+  padding:2px 8px;border-radius:5px;font-family:var(--mono);margin-right:8px;
+  border:1px solid;
+}
+.cvss-badge.critical{background:rgba(255,61,87,.1);color:var(--c-crit);border-color:rgba(255,61,87,.3)}
+.cvss-badge.high{background:rgba(255,104,32,.1);color:var(--c-high);border-color:rgba(255,104,32,.3)}
+.cvss-badge.medium{background:rgba(255,176,32,.1);color:var(--c-med);border-color:rgba(255,176,32,.3)}
+.cvss-badge.low{background:rgba(56,180,255,.1);color:var(--c-low);border-color:rgba(56,180,255,.3)}
+
+/* Reproduction block */
+.repro-block{margin-top:8px}
+.repro-tag{font-size:.62rem;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:var(--a2);margin-bottom:4px}
+
+/* References */
+.ref-list{display:flex;flex-direction:column;gap:5px}
+.ref-item{
+  display:inline-flex;align-items:center;gap:6px;
+  font-size:.8rem;color:var(--a2);text-decoration:none;
+  padding:5px 10px;border-radius:6px;
+  background:var(--s1);border:1px solid var(--b1);
+  transition:background .15s, border-color .15s;
+}
+.ref-item:hover{background:var(--s3);border-color:var(--b2);text-decoration:underline}
+.ref-src{color:var(--t3);font-size:.7rem;font-family:var(--mono)}
+
+/* Findings toolbar (search + count) */
+.findings-toolbar{
+  display:flex;align-items:center;gap:12px;
+  margin-bottom:10px;
+}
+.findings-toolbar .search-input{flex:1;width:auto}
+.findings-count{font-size:.74rem;color:var(--t3);font-family:var(--mono);white-space:nowrap}
 
 /* ── Header builder ── */
 .hdr-builder{background:var(--s1);border:1px solid var(--b1);border-radius:var(--r-sm);padding:12px 13px;transition:border-color .15s}
@@ -1054,7 +1112,7 @@ pre.snip{
   .kpi-value{font-size:1.5rem}
   .grid2,.grid3{grid-template-columns:1fr}
   .scan-row{grid-template-columns:1fr 90px;gap:8px;font-size:.78rem}
-  .scan-row .meta,.scan-row .findings-num{display:none}
+  .scan-row .meta,.scan-row .findings-cell{display:none}
   .tb-btn.ghost{display:none}
   .search-input{width:100%}
 }
@@ -1954,9 +2012,40 @@ function scanRow(j){
     '<div class="target" title="'+esc(tgt)+'">'+esc(tgt)+'</div>'+
     '<div class="meta">'+esc(j.profile||'normal')+'</div>'+
     '<div class="meta">'+esc(when)+'</div>'+
-    '<div class="findings-num '+(fcount?'':'zero')+'" title="findings">'+fcount+'</div>'+
+    '<div class="findings-cell">'+sevMiniBar(sev)+'<span class="findings-num'+(fcount?'':' zero')+'">'+fcount+'</span></div>'+
     '<div>'+statusPill(j.status)+'</div>'+
   '</div>';
+}
+
+function sevMiniBar(sev){
+  var keys=['CRITICAL','HIGH','MEDIUM','LOW','INFO'];
+  var clss=['sb-crit','sb-high','sb-med','sb-low','sb-info'];
+  var total=0;keys.forEach(function(k){total+=sev[k]||0;});
+  if(!total)return '<span class="sev-mini-bar" title="no findings"></span>';
+  var html='<span class="sev-mini-bar" title="'+keys.map(function(k){return k+':'+(sev[k]||0);}).join(' · ')+'">';
+  keys.forEach(function(k,i){
+    var v=sev[k]||0;if(!v)return;
+    html+='<div class="'+clss[i]+'" style="width:'+((v/total)*100).toFixed(1)+'%"></div>';
+  });
+  html+='</span>';
+  return html;
+}
+
+/* Vulnerability ID → short category label, used in finding pills */
+var VULN_LABELS={
+  'B-001':'BACKUP','C-001':'CRAWL','C-002':'CMDI','C-003':'EMAIL','C-004':'JS-MINE',
+  'CR-001':'CORS','D-001':'DISCOVERY','E-001':'CVE','G-001':'GIT','H-001':'HEADERS',
+  'I-001':'SSTI','J-001':'JWT','K-001':'COOKIE','M-001':'METHOD','OOB-001':'OOB',
+  'R-001':'REDIRECT','S-001':'SQLI','S-002':'BSQLI','S-003':'SSRF','SS-001':'SSRF-META',
+  'T-001':'TRAVERSAL','W-001':'WAF','X-001':'XSS','X-010':'XSS',
+  'CH-001':'CHAIN','CH-002':'CHAIN','CH-003':'CHAIN','CH-004':'CHAIN','CH-005':'CHAIN','CH-006':'CHAIN'
+};
+function vulnLabel(id){
+  if(!id)return '';
+  if(VULN_LABELS[id])return VULN_LABELS[id];
+  if(/^CH-/.test(id))return 'CHAIN';
+  if(/^CVE-/i.test(id))return 'CVE';
+  return '';
 }
 
 function statusPill(s){
@@ -2286,8 +2375,13 @@ function renderResults(r,jobMeta){
   var counts={};
   findings.forEach(function(f){var s=(f.Severity||'INFO').toUpperCase();counts[s]=(counts[s]||0)+1;});
 
+  // Reset filter state for the freshly-rendered detail
+  detailFilters={sev:{},q:''};
+
+  // Severity badges become click-to-filter chips
   $('sev-bar').innerHTML=SEV_ORDER.filter(function(s){return counts[s];}).map(function(s){
-    return '<div class="sev-badge '+s.toLowerCase()+'"><div class="sev-dot"></div>'+s+' <strong>'+counts[s]+'</strong></div>';
+    return '<button type="button" class="sev-badge '+s.toLowerCase()+'" data-sev="'+s+'" onclick="toggleSevFilter(\''+s+'\')">'+
+      '<div class="sev-dot"></div>'+s+' <strong>'+counts[s]+'</strong></button>';
   }).join('');
 
   if(!findings.length){
@@ -2301,7 +2395,50 @@ function renderResults(r,jobMeta){
     return ra-rb;
   });
 
-  $('findings').innerHTML=findings.map(function(f,i){return buildCard(f,i);}).join('');
+  var search='<div class="findings-toolbar">'+
+    '<input type="search" id="findings-q" class="search-input" placeholder="Filter findings by ID, type, or text…" oninput="onFindingSearch(this.value)">'+
+    '<span class="findings-count" id="findings-count">'+findings.length+' findings</span>'+
+  '</div>';
+  var emptyHint='<div class="empty" id="findings-empty" style="display:none">No findings match the current filter.</div>';
+  $('findings').innerHTML=search+emptyHint+findings.map(function(f,i){return buildCard(f,i);}).join('');
+}
+
+/* Detail-view filter state and handlers */
+var detailFilters={sev:{},q:''};
+
+function toggleSevFilter(s){
+  if(detailFilters.sev[s])delete detailFilters.sev[s];
+  else detailFilters.sev[s]=true;
+  applyFindingFilters();
+}
+
+function onFindingSearch(q){
+  detailFilters.q=(q||'').toLowerCase().trim();
+  applyFindingFilters();
+}
+
+function applyFindingFilters(){
+  var sevFilter=detailFilters.sev;
+  var anySev=Object.keys(sevFilter).length>0;
+  var q=detailFilters.q;
+  var visible=0,total=0;
+  document.querySelectorAll('#findings .fc').forEach(function(c){
+    total++;
+    var s=c.getAttribute('data-sev');
+    var t=c.getAttribute('data-text')||'';
+    var sevOK=!anySev||sevFilter[s];
+    var qOK=!q||t.indexOf(q)>=0;
+    var show=sevOK&&qOK;
+    c.style.display=show?'':'none';
+    if(show)visible++;
+  });
+  document.querySelectorAll('#sev-bar .sev-badge').forEach(function(b){
+    var s=b.getAttribute('data-sev');
+    b.classList.toggle('active',!!sevFilter[s]);
+    b.classList.toggle('dimmed',anySev&&!sevFilter[s]);
+  });
+  var emp=$('findings-empty');if(emp)emp.style.display=visible?'none':'block';
+  var cnt=$('findings-count');if(cnt)cnt.textContent=(visible===total?total+' findings':visible+' of '+total+' findings');
 }
 
 function sumCard(k,v){
@@ -2311,11 +2448,27 @@ function sumCard(k,v){
 function buildCard(f,i){
   var sev=(f.Severity||'INFO').toUpperCase();
   var sc=sev.toLowerCase();
+  var vid=f.VulnerabilityID||'';
+  var label=vulnLabel(vid);
   var ev=f.evidence||[];
   var ver=f.verification||{};
+  var rep=f.reproduction||null;
+  var imp=f.impact||null;
+  var refs=f.references||[];
   var body='';
 
   if(f.Description)body+='<div class="fl">Description</div><div class="fv">'+esc(f.Description)+'</div>';
+
+  if(imp&&(imp.summary||imp.cvss_base)){
+    body+='<div class="fl">Impact</div><div class="fv">';
+    if(imp.cvss_base){
+      var cvssClass=imp.cvss_base>=9?'critical':imp.cvss_base>=7?'high':imp.cvss_base>=4?'medium':'low';
+      body+='<span class="cvss-badge '+cvssClass+'" title="CVSS base score">CVSS '+imp.cvss_base.toFixed(1)+'</span> ';
+    }
+    if(imp.summary)body+=esc(imp.summary);
+    body+='</div>';
+  }
+
   if(f.Remediation)body+='<div class="fl">Remediation</div><div class="fv">'+esc(f.Remediation)+'</div>';
 
   if(ver.status){
@@ -2329,22 +2482,50 @@ function buildCard(f,i){
     body+='<div class="fl">Request</div><div class="fv"><code>'+esc((f.Request.Method||'GET')+' '+f.Request.URL)+'</code></div>';
   }
 
+  if(rep&&(rep.curl||rep.raw_http||rep.expected)){
+    body+='<div class="fl">Reproduction</div>';
+    if(rep.curl)body+='<div class="repro-block"><div class="repro-tag">curl</div><pre class="snip">'+esc(rep.curl)+'</pre></div>';
+    if(rep.raw_http)body+='<div class="repro-block"><div class="repro-tag">raw HTTP</div><pre class="snip">'+esc(rep.raw_http)+'</pre></div>';
+    if(rep.expected)body+='<div class="fv" style="margin-top:6px"><span style="color:var(--t3);font-size:.74rem">expected:</span> '+esc(rep.expected)+'</div>';
+  }
+
   if(ev.length){
     body+='<div class="fl">Evidence</div>';
     ev.forEach(function(e){
-      var parts='';
-      if(e.url)parts+='<span class="ev-url">'+esc(e.url)+'</span>';
-      if(e.status_code)parts+='<span class="ev-tag">HTTP '+e.status_code+'</span>';
-      if(e.notes)parts+='<span class="ev-tag">'+esc(e.notes)+'</span>';
-      var snip=e.snippet?'<pre class="snip">'+esc(e.snippet)+'</pre>':'';
-      body+='<div class="ev-block"><div class="ev-meta">'+parts+'</div>'+snip+'</div>';
+      var meta='';
+      if(e.step)meta+='<span class="ev-step">'+esc(e.step)+'</span>';
+      if(e.url)meta+='<span class="ev-url">'+esc(e.url)+'</span>';
+      if(e.status_code)meta+='<span class="ev-tag">HTTP '+e.status_code+'</span>';
+      if(e.notes)meta+='<span class="ev-tag">'+esc(e.notes)+'</span>';
+      var title=e.title?'<div class="ev-title">'+esc(e.title)+'</div>':'';
+      var showSnip=e.snippet&&e.snippet!==e.title;
+      var snip=showSnip?'<pre class="snip">'+esc(e.snippet)+'</pre>':'';
+      body+='<div class="ev-block">'+title+(meta?'<div class="ev-meta">'+meta+'</div>':'')+snip+'</div>';
     });
   }
 
-  return '<div class="fc '+sc+'" id="fc'+i+'">'+
+  if(refs.length){
+    body+='<div class="fl">References</div><div class="ref-list">';
+    refs.forEach(function(r){
+      var txt=r.title||r.id||r.url||'reference';
+      var src=r.source?' <span class="ref-src">['+esc(r.source)+']</span>':'';
+      if(r.url){
+        body+='<a class="ref-item" href="'+esc(r.url)+'" target="_blank" rel="noopener">'+esc(txt)+src+'</a>';
+      }else{
+        body+='<span class="ref-item">'+esc(txt)+src+'</span>';
+      }
+    });
+    body+='</div>';
+  }
+
+  // Build searchable text blob for the filter
+  var searchBlob=(vid+' '+sev+' '+label+' '+(f.Description||'')+' '+(f.Remediation||'')).toLowerCase();
+  var pillTxt=label?sev+' · '+label:sev;
+
+  return '<div class="fc '+sc+'" id="fc'+i+'" data-sev="'+sev+'" data-text="'+esc(searchBlob)+'">'+
     '<div class="fc-head" onclick="tog('+i+')">'+
-      '<span class="fc-id">'+esc(f.VulnerabilityID||'')+'</span>'+
-      '<span class="pill '+sc+'">'+sev+'</span>'+
+      '<span class="fc-id">'+esc(vid)+'</span>'+
+      '<span class="pill '+sc+'">'+esc(pillTxt)+'</span>'+
       '<span class="fc-desc" title="'+esc(f.Description||'')+'">'+esc(f.Description||'')+'</span>'+
       '<svg class="fc-arrow" id="cv'+i+'" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>'+
     '</div>'+
