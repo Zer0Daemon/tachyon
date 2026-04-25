@@ -124,39 +124,40 @@ Examples:
 ./tachyon --target https://app.example.com --output sarif > findings.sarif
 ```
 
-## YAML Signatures and Templates
+## Tachyon Templates
 
-Load signature/template packs with:
+Load template packs with:
 
 ```bash
-./tachyon --target https://app.example.com --signatures "./signatures/*.yaml,./custom"
+./tachyon --target https://app.example.com --templates "./templates/*.yaml,./custom"
 ```
 
-Supported pack styles:
+Tachyon Templates are deliberately minimal: one request per template,
+matchers limited to `status` / `word` / `regex`, no DSL, no payload
+fuzzing. Template traffic reuses the scanner's HTTP client, so auth,
+retries, and rate limits are applied the same as for built-in checks.
 
-- legacy `checks` schema
-- template-oriented schema with multi-request logic
-
-### Template schema example
+### Template schema
 
 ```yaml
 templates:
   - id: T-EXAMPLE
-    info:
-      name: Example template
-      description: Detects a known response pattern
-      severity: MEDIUM
-      remediation: Apply vendor patch
-    requests:
-      - method: GET
-        path: "/"
-        matchers_condition: and
-        matchers:
-          - type: status
-            status: [200]
-          - type: word
-            part: body
-            words: ["vulnerable-marker"]
+    name: Example template
+    severity: MEDIUM
+    description: Detects a known response pattern
+    remediation: Apply vendor patch
+    request:
+      method: GET
+      path: /
+      headers:
+        X-Custom: probe
+    matchers_condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        words: ["vulnerable-marker"]
 ```
 
 Supported matcher types:
@@ -165,12 +166,9 @@ Supported matcher types:
 - `word` (`body` or `header`)
 - `regex` (`body` or `header`)
 
-Supported template variables:
-
-- `{{BaseURL}}`
-- `{{Hostname}}`
-- `{{Host}}`
-- `{{Scheme}}`
+A single-file template may either wrap one spec under `template:` or
+write the fields (`id`, `name`, `request`, `matchers`, ...) at the top
+level. Paths are resolved against the scan target.
 
 ## Exploit-DB Enrichment
 
@@ -235,7 +233,7 @@ Real-world targets are often behind login/session controls. Use global auth opti
 ## Operator Workflow
 
 1. Run bounded recon with verbose logging.
-2. Rerun with tuned scope/budgets and optional signatures/templates.
+2. Rerun with tuned scope/budgets and optional Tachyon Templates.
 3. Export HTML/SARIF evidence.
 4. Validate high-impact findings manually.
 5. Retest after remediation with same run profile for comparability.

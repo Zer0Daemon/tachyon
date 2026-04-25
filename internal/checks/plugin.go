@@ -1,7 +1,43 @@
 package checks
 
+// plugin.go
+//
+// Tachyon Templates — a deliberately small YAML check format.
+//
+// Design goals:
+//   * One request per template.
+//   * Matchers cover the 95% case: status code, word (substring), regex.
+//   * No DSL, no nested conditions, no payload fuzzing.
+//   * Uses the shared httpx.Client so auth, retries, and rate limiting
+//     apply to template traffic exactly as they do to built-in checks.
+//
+// YAML schema:
+//
+//   id:       CVE-2024-12345        # required, becomes VulnerabilityID
+//   name:     "Short title"         # required
+//   severity: HIGH                  # INFO|LOW|MEDIUM|HIGH|CRITICAL (default INFO)
+//   description: "Longer text"      # optional
+//   remediation: "Fix steps"        # optional
+//   request:
+//     method: GET                   # default GET
+//     path:   /admin/config         # required; resolved against target base URL
+//     headers:                      # optional
+//       X-Foo: bar
+//   matchers:                       # at least one required
+//     - type: status
+//       status: [200, 401]
+//     - type: word
+//       part: body                  # body|header (default body)
+//       words: ["admin", "console"]
+//     - type: regex
+//       part: body
+//       regex: ["Server:\\s*nginx/1\\.18"]
+//   matchers_condition: and         # and|or (default or)
+//
+// A multi-template file uses `templates: [...]`; a single-template file
+// may use `template: {...}` or put the fields at the top level directly.
+
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +46,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/Zer0Daemon/tachyon/internal/engine"
@@ -20,130 +55,81 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// SignaturePack: top-level YAML envelope (legacy + template schemas)
+// Schema
 // ---------------------------------------------------------------------------
 
-type SignaturePack struct {
-	Checks    []SignatureCheck `yaml:"checks"`
-	Templates []TemplateSpec  `yaml:"templates"`
-	Template  *TemplateSpec   `yaml:"template"`
+// TemplatePack is the on-disk envelope. All three fields are optional;
+// loader merges whichever are present.
+type TemplatePack struct {
+	Templates []TemplateSpec `yaml:"templates"`
+	Template  *TemplateSpec  `yaml:"template"`
+
+	// Inline single-template fields. Present so operators can drop a
+	// minimal `id:/name:/request:/matchers:` file without wrapping it
+	// under `template:`.
+	ID          string            `yaml:"id,omitempty"`
+	Name        string            `yaml:"name,omitempty"`
+	Severity    string            `yaml:"severity,omitempty"`
+	Description string            `yaml:"description,omitempty"`
+	Remediation string            `yaml:"remediation,omitempty"`
+	Request     *TemplateRequest  `yaml:"request,omitempty"`
+	Matchers    []TemplateMatcher `yaml:"matchers,omitempty"`
+	Condition   string            `yaml:"matchers_condition,omitempty"`
 }
-
-// ---------------------------------------------------------------------------
-// Legacy schema (kept for backward compatibility)
-// ---------------------------------------------------------------------------
-
-type SignatureCheck struct {
-	ID          string            `yaml:"id"`
-	Name        string            `yaml:"name"`
-	Description string            `yaml:"description"`
-	Severity    string            `yaml:"severity"`
-	Remediation string            `yaml:"remediation"`
-	Path        string            `yaml:"path"`
-	Method      string            `yaml:"method"`
-	Header      map[string]string `yaml:"header"`
-	MatchStatus []int             `yaml:"match_status"`
-	MatchBody   []string          `yaml:"match_body"`
-	MatchRegex  []string          `yaml:"match_regex"`
-}
-
-type SignaturePlugin struct {
-	spec SignatureCheck
-	re   []*regexp.Regexp
-}
-
-// ---------------------------------------------------------------------------
-// Template schema (Nuclei-inspired)
-// ---------------------------------------------------------------------------
 
 type TemplateSpec struct {
-	ID       string              `yaml:"id"`
-	Info     TemplateInfo        `yaml:"info"`
-	Payloads map[string][]string `yaml:"payloads"`
-	Requests []TemplateRequest   `yaml:"requests"`
-}
-
-// TemplateInfo now includes author, tags, references, CVE-ID and CVSS score.
-type TemplateInfo struct {
-	Name        string   `yaml:"name"`
-	Description string   `yaml:"description"`
-	Severity    string   `yaml:"severity"`
-	Remediation string   `yaml:"remediation"`
-	Author      string   `yaml:"author"`
-	Tags        []string `yaml:"tags"`
-	Reference   []string `yaml:"reference"`
-	CVEID       string   `yaml:"cve-id"`
-	CVSSScore   float64  `yaml:"cvss-score"`
+	ID          string            `yaml:"id"`
+	Name        string            `yaml:"name"`
+	Severity    string            `yaml:"severity"`
+	Description string            `yaml:"description"`
+	Remediation string            `yaml:"remediation"`
+	Request     TemplateRequest   `yaml:"request"`
+	Matchers    []TemplateMatcher `yaml:"matchers"`
+	// Condition controls how the matcher list is combined.
+	// "and" = every matcher must match; "or" (default) = any one.
+	Condition string `yaml:"matchers_condition"`
 }
 
 type TemplateRequest struct {
-	Method            string              `yaml:"method"`
-	Path              string              `yaml:"path"`
-	Header            map[string]string   `yaml:"header"`
-	Params            map[string]string   `yaml:"params"`
-	Body              string              `yaml:"body"`
-	ContentType       string              `yaml:"content_type"`
-	Attack            string              `yaml:"attack"` // batteringram|pitchfork|clusterbomb
-	Matchers          []TemplateMatcher   `yaml:"matchers"`
-	MatchersCondition string              `yaml:"matchers_condition"`
-	Extractors        []TemplateExtractor `yaml:"extractors"`
+	Method  string            `yaml:"method"`
+	Path    string            `yaml:"path"`
+	Headers map[string]string `yaml:"headers"`
 }
 
-// TemplateMatcher now supports negative matching and Nuclei-compat extensions.
+// TemplateMatcher is intentionally minimal: status / word / regex.
+// `part` selects body (default) or header for word/regex matchers.
 type TemplateMatcher struct {
-	Type     string   `yaml:"type"` // status|word|regex|binary|dsl
-	Status   []int    `yaml:"status"`
-	Words    []string `yaml:"words"`
-	Regex    []string `yaml:"regex"`
-	Part     string   `yaml:"part"` // body|header|all|request
-	Negative bool     `yaml:"negative"`
-
-	// Nuclei-compat extensions (see nuclei_compat.go for semantics)
-	Condition       string   `yaml:"condition"`        // "and" or "or" across patterns within this matcher
-	CaseInsensitive bool     `yaml:"case-insensitive"` // applies to `word` matchers
-	Binary          []string `yaml:"binary"`           // hex-encoded patterns for type=binary
-	DSL             []string `yaml:"dsl"`              // expressions for type=dsl
-}
-
-// TemplateExtractor captures values from a response for use in subsequent steps.
-type TemplateExtractor struct {
-	Name  string `yaml:"name"`
-	Type  string `yaml:"type"` // regex
-	Part  string `yaml:"part"` // body|header
-	Regex string `yaml:"regex"`
-	Group int    `yaml:"group"` // capture group index (0 = full match)
+	Type   string   `yaml:"type"` // status|word|regex
+	Part   string   `yaml:"part"` // body|header (default body)
+	Status []int    `yaml:"status"`
+	Words  []string `yaml:"words"`
+	Regex  []string `yaml:"regex"`
 }
 
 // ---------------------------------------------------------------------------
-// Pre-compiled internal types (regexes compiled once at load time)
+// Compiled plugin
 // ---------------------------------------------------------------------------
-
-type precompiledRequest struct {
-	spec       TemplateRequest
-	matchers   []precompiledMatcher
-	extractors []precompiledExtractor
-}
-
-type precompiledMatcher struct {
-	orig    TemplateMatcher
-	regexps []*regexp.Regexp
-}
-
-type precompiledExtractor struct {
-	orig TemplateExtractor
-	re   *regexp.Regexp
-}
 
 type TemplatePlugin struct {
-	spec    TemplateSpec
-	precomp []precompiledRequest
+	spec     TemplateSpec
+	matchers []compiledMatcher
+}
+
+type compiledMatcher struct {
+	kind   string // status|word|regex
+	part   string // body|header
+	status []int
+	words  []string
+	regex  []*regexp.Regexp
 }
 
 // ---------------------------------------------------------------------------
 // Loading
 // ---------------------------------------------------------------------------
 
-func LoadSignaturePlugins(paths []string) ([]engine.Check, error) {
+// LoadTemplatePlugins walks the supplied paths (files, directories, or
+// globs) and compiles every template it finds into an engine.Check.
+func LoadTemplatePlugins(paths []string) ([]engine.Check, error) {
 	var out []engine.Check
 	for _, p := range paths {
 		p = strings.TrimSpace(p)
@@ -159,36 +145,46 @@ func LoadSignaturePlugins(paths []string) ([]engine.Check, error) {
 			if err != nil {
 				return nil, err
 			}
-			var pack SignaturePack
+			var pack TemplatePack
 			if err := yaml.Unmarshal(b, &pack); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", file, err)
 			}
-
-			// Template-style checks
-			templateSpecs := make([]TemplateSpec, 0, len(pack.Templates)+1)
-			templateSpecs = append(templateSpecs, pack.Templates...)
-			if pack.Template != nil {
-				templateSpecs = append(templateSpecs, *pack.Template)
+			specs := collectSpecs(pack)
+			if len(specs) == 0 {
+				return nil, fmt.Errorf("%s: no templates found", file)
 			}
-			for _, t := range templateSpecs {
+			for _, t := range specs {
 				pl, err := NewTemplatePlugin(t)
 				if err != nil {
 					return nil, fmt.Errorf("bad template %s (%s): %w", t.ID, file, err)
 				}
 				out = append(out, pl)
 			}
-
-			// Legacy checks
-			for _, c := range pack.Checks {
-				pl, err := NewSignaturePlugin(c)
-				if err != nil {
-					return nil, fmt.Errorf("bad signature %s (%s): %w", c.ID, file, err)
-				}
-				out = append(out, pl)
-			}
 		}
 	}
 	return out, nil
+}
+
+func collectSpecs(pack TemplatePack) []TemplateSpec {
+	specs := make([]TemplateSpec, 0, len(pack.Templates)+2)
+	specs = append(specs, pack.Templates...)
+	if pack.Template != nil {
+		specs = append(specs, *pack.Template)
+	}
+	// Inline single-template form.
+	if pack.ID != "" && pack.Request != nil {
+		specs = append(specs, TemplateSpec{
+			ID:          pack.ID,
+			Name:        pack.Name,
+			Severity:    pack.Severity,
+			Description: pack.Description,
+			Remediation: pack.Remediation,
+			Request:     *pack.Request,
+			Matchers:    pack.Matchers,
+			Condition:   pack.Condition,
+		})
+	}
+	return specs
 }
 
 func expandPath(p string) ([]string, error) {
@@ -217,589 +213,188 @@ func expandPath(p string) ([]string, error) {
 	return []string{p}, nil
 }
 
-// ---------------------------------------------------------------------------
-// Constructors
-// ---------------------------------------------------------------------------
-
-func NewSignaturePlugin(spec SignatureCheck) (*SignaturePlugin, error) {
-	if spec.ID == "" {
-		return nil, errors.New("missing id")
-	}
-	if spec.Method == "" {
-		spec.Method = http.MethodGet
-	}
-	var compiled []*regexp.Regexp
-	for _, s := range spec.MatchRegex {
-		r, err := regexp.Compile(s)
-		if err != nil {
-			return nil, err
-		}
-		compiled = append(compiled, r)
-	}
-	return &SignaturePlugin{spec: spec, re: compiled}, nil
-}
-
 func NewTemplatePlugin(spec TemplateSpec) (*TemplatePlugin, error) {
 	if strings.TrimSpace(spec.ID) == "" {
 		return nil, errors.New("missing id")
 	}
-	if len(spec.Requests) == 0 {
-		return nil, errors.New("missing requests")
+	if strings.TrimSpace(spec.Request.Path) == "" {
+		return nil, errors.New("missing request.path")
+	}
+	if len(spec.Matchers) == 0 {
+		return nil, errors.New("missing matchers")
+	}
+	if strings.TrimSpace(spec.Request.Method) == "" {
+		spec.Request.Method = http.MethodGet
+	}
+	if strings.TrimSpace(spec.Severity) == "" {
+		spec.Severity = "INFO"
+	}
+	if strings.TrimSpace(spec.Name) == "" {
+		spec.Name = spec.ID
+	}
+	if strings.TrimSpace(spec.Description) == "" {
+		spec.Description = spec.Name
+	}
+	if strings.TrimSpace(spec.Condition) == "" {
+		spec.Condition = "or"
 	}
 
-	// Apply defaults
-	if strings.TrimSpace(spec.Info.Severity) == "" {
-		spec.Info.Severity = "INFO"
+	compiled := make([]compiledMatcher, 0, len(spec.Matchers))
+	for i, m := range spec.Matchers {
+		cm, err := compileMatcher(m)
+		if err != nil {
+			return nil, fmt.Errorf("matcher[%d]: %w", i, err)
+		}
+		compiled = append(compiled, cm)
 	}
-	if strings.TrimSpace(spec.Info.Name) == "" {
-		spec.Info.Name = spec.ID
-	}
-	if strings.TrimSpace(spec.Info.Description) == "" {
-		spec.Info.Description = spec.Info.Name
-	}
+	return &TemplatePlugin{spec: spec, matchers: compiled}, nil
+}
 
-	// Pre-compile all regexes
-	precomp := make([]precompiledRequest, len(spec.Requests))
-	for i, req := range spec.Requests {
-		if strings.TrimSpace(req.Method) == "" {
-			spec.Requests[i].Method = http.MethodGet
-			req.Method = http.MethodGet
+func compileMatcher(m TemplateMatcher) (compiledMatcher, error) {
+	kind := strings.ToLower(strings.TrimSpace(m.Type))
+	part := strings.ToLower(strings.TrimSpace(m.Part))
+	if part == "" {
+		part = "body"
+	}
+	if part != "body" && part != "header" {
+		return compiledMatcher{}, fmt.Errorf("unsupported part %q (expected body|header)", m.Part)
+	}
+	cm := compiledMatcher{kind: kind, part: part, status: m.Status, words: m.Words}
+	switch kind {
+	case "status":
+		if len(m.Status) == 0 {
+			return cm, errors.New("status matcher requires status: [..]")
 		}
-		if strings.TrimSpace(req.Path) == "" {
-			return nil, fmt.Errorf("request[%d] missing path", i)
+	case "word":
+		if len(m.Words) == 0 {
+			return cm, errors.New("word matcher requires words: [..]")
 		}
-		if strings.TrimSpace(req.MatchersCondition) == "" {
-			spec.Requests[i].MatchersCondition = "or"
-			req.MatchersCondition = "or"
+	case "regex":
+		if len(m.Regex) == 0 {
+			return cm, errors.New("regex matcher requires regex: [..]")
 		}
-
-		// Compile matchers
-		cms := make([]precompiledMatcher, len(req.Matchers))
-		for j, m := range req.Matchers {
-			var regexps []*regexp.Regexp
-			for _, raw := range m.Regex {
-				re, err := regexp.Compile(raw)
-				if err != nil {
-					return nil, fmt.Errorf("template %s request[%d] matcher[%d] bad regex %q: %w", spec.ID, i, j, raw, err)
-				}
-				regexps = append(regexps, re)
+		for _, raw := range m.Regex {
+			re, err := regexp.Compile(raw)
+			if err != nil {
+				return cm, fmt.Errorf("bad regex %q: %w", raw, err)
 			}
-			cms[j] = precompiledMatcher{orig: m, regexps: regexps}
+			cm.regex = append(cm.regex, re)
 		}
-
-		// Compile extractors
-		ces := make([]precompiledExtractor, len(req.Extractors))
-		for j, e := range req.Extractors {
-			var re *regexp.Regexp
-			if e.Regex != "" {
-				var err error
-				re, err = regexp.Compile(e.Regex)
-				if err != nil {
-					return nil, fmt.Errorf("template %s request[%d] extractor[%d] bad regex %q: %w", spec.ID, i, j, e.Regex, err)
-				}
-			}
-			if strings.TrimSpace(e.Part) == "" {
-				e.Part = "body"
-			}
-			ces[j] = precompiledExtractor{orig: e, re: re}
-		}
-
-		precomp[i] = precompiledRequest{
-			spec:       spec.Requests[i],
-			matchers:   cms,
-			extractors: ces,
-		}
+	default:
+		return cm, fmt.Errorf("unsupported matcher type %q (expected status|word|regex)", m.Type)
 	}
-
-	return &TemplatePlugin{spec: spec, precomp: precomp}, nil
+	return cm, nil
 }
 
 // ---------------------------------------------------------------------------
-// Interface implementations
+// engine.Check interface
 // ---------------------------------------------------------------------------
-
-func (p *SignaturePlugin) ID() string          { return p.spec.ID }
-func (p *SignaturePlugin) Name() string        { return p.spec.Name }
-func (p *SignaturePlugin) Description() string { return p.spec.Description }
 
 func (p *TemplatePlugin) ID() string          { return p.spec.ID }
-func (p *TemplatePlugin) Name() string        { return p.spec.Info.Name }
-func (p *TemplatePlugin) Description() string { return p.spec.Info.Description }
-
-// ---------------------------------------------------------------------------
-// SignaturePlugin.Run (legacy)
-// ---------------------------------------------------------------------------
-
-func (p *SignaturePlugin) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
-	base, err := url.Parse(ep.URL)
-	if err != nil {
-		return nil, nil, nil
-	}
-	u := base.ResolveReference(&url.URL{Path: p.spec.Path}).String()
-
-	req, err := http.NewRequest(p.spec.Method, u, nil)
-	if err != nil {
-		return nil, nil, nil
-	}
-	for k, v := range p.spec.Header {
-		req.Header.Set(k, v)
-	}
-
-	rsp, err := client.Do(ctx, req)
-	if err != nil {
-		return nil, nil, nil
-	}
-
-	if !p.matches(rsp) {
-		return nil, nil, nil
-	}
-
-	bodyStr := string(rsp.Body)
-	return []types.Finding{{
-		VulnerabilityID: p.spec.ID,
-		Severity:        p.spec.Severity,
-		Description:     p.spec.Description,
-		Remediation:     p.spec.Remediation,
-		Request:         types.ScanRequest{URL: u, Method: p.spec.Method, Headers: p.spec.Header},
-		HTTPResponse:    rsp.Body,
-		Verification:    types.Verification{Status: "suspected", Confidence: 0.7, Method: "signature"},
-		Evidence: []types.Evidence{{
-			URL:        u,
-			StatusCode: rsp.StatusCode,
-			Snippet:    bodyStr[:min(len(bodyStr), 240)],
-			Notes:      "signature-match",
-		}},
-	}}, nil, nil
-}
-
-func (p *SignaturePlugin) matches(rsp *httpx.Response) bool {
-	if rsp == nil {
-		return false
-	}
-	if len(p.spec.MatchStatus) > 0 {
-		for _, code := range p.spec.MatchStatus {
-			if rsp.StatusCode == code {
-				return true
-			}
-		}
-	}
-	body := string(rsp.Body)
-	for _, s := range p.spec.MatchBody {
-		if s != "" && strings.Contains(body, s) {
-			return true
-		}
-	}
-	for _, r := range p.re {
-		if r != nil && r.MatchString(body) {
-			return true
-		}
-	}
-	return false
-}
-
-// ---------------------------------------------------------------------------
-// TemplatePlugin.Run (new: payloads, extractors, POST body, negative matchers)
-// ---------------------------------------------------------------------------
+func (p *TemplatePlugin) Name() string        { return p.spec.Name }
+func (p *TemplatePlugin) Description() string { return p.spec.Description }
 
 func (p *TemplatePlugin) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
 	base, err := url.Parse(ep.URL)
 	if err != nil {
 		return nil, nil, nil
 	}
+	rel, err := url.Parse(p.spec.Request.Path)
+	if err != nil {
+		return nil, nil, nil
+	}
+	u := base.ResolveReference(rel).String()
 
-	baseVars := map[string]string{
-		"BaseURL":  strings.TrimRight(base.String(), "/"),
-		"Hostname": base.Hostname(),
-		"Host":     base.Host,
-		"Scheme":   base.Scheme,
+	req, err := http.NewRequest(p.spec.Request.Method, u, nil)
+	if err != nil {
+		return nil, nil, nil
+	}
+	for k, v := range p.spec.Request.Headers {
+		req.Header.Set(k, v)
 	}
 
-	// Determine attack mode from the first request that declares one.
-	attackMode := ""
-	for _, r := range p.spec.Requests {
-		if r.Attack != "" {
-			attackMode = r.Attack
-			break
-		}
+	rsp, err := client.Do(ctx, req)
+	if err != nil || rsp == nil {
+		return nil, nil, nil
 	}
 
-	combos := generatePayloadCombos(p.spec.Payloads, attackMode)
-
-	for _, combo := range combos {
-		if finding, ok := p.runWithCombo(ctx, client, ep, base, baseVars, combo); ok {
-			return []types.Finding{finding}, nil, nil
-		}
-	}
-	return nil, nil, nil
-}
-
-func (p *TemplatePlugin) runWithCombo(
-	ctx context.Context,
-	client *httpx.Client,
-	ep engine.Endpoint,
-	base *url.URL,
-	baseVars map[string]string,
-	payloadCombo map[string]string,
-) (types.Finding, bool) {
-	// Merge base vars + payload combo into working vars.
-	vars := make(map[string]string, len(baseVars)+len(payloadCombo))
-	for k, v := range baseVars {
-		vars[k] = v
-	}
-	for k, v := range payloadCombo {
-		vars[k] = v
+	if !p.evaluate(rsp) {
+		return nil, nil, nil
 	}
 
-	var allEvidence []types.Evidence
-
-	for stepIdx, pr := range p.precomp {
-		reqSpec := pr.spec
-
-		reqURL, err := buildRequestURL(base, reqSpec, vars)
-		if err != nil {
-			return types.Finding{}, false
-		}
-
-		// Build request — support POST body.
-		var req *http.Request
-		if reqSpec.Body != "" {
-			bodyStr := interpolate(reqSpec.Body, vars)
-			req, err = http.NewRequest(reqSpec.Method, reqURL, bytes.NewBufferString(bodyStr))
-		} else {
-			req, err = http.NewRequest(reqSpec.Method, reqURL, nil)
-		}
-		if err != nil {
-			return types.Finding{}, false
-		}
-
-		// Set Content-Type if a body is present.
-		if reqSpec.Body != "" {
-			ct := reqSpec.ContentType
-			if ct == "" {
-				ct = "application/x-www-form-urlencoded"
-			}
-			req.Header.Set("Content-Type", ct)
-		}
-
-		for k, v := range reqSpec.Header {
-			req.Header.Set(k, interpolate(v, vars))
-		}
-
-		rsp, err := client.Do(ctx, req)
-		if err != nil {
-			return types.Finding{}, false
-		}
-
-		matched := evalMatchersPrecomp(pr.matchers, reqSpec.MatchersCondition, rsp)
-
-		// Run extractors — captured values become available to subsequent steps.
-		for _, ext := range pr.extractors {
-			if val, ok := runExtractor(ext, rsp); ok {
-				vars[ext.orig.Name] = val
-			}
-		}
-
-		payloadNote := ""
-		if len(payloadCombo) > 0 {
-			payloadNote = fmt.Sprintf(" payload=%v", payloadCombo)
-		}
-		allEvidence = append(allEvidence, types.Evidence{
-			Step:       fmt.Sprintf("request-%d", stepIdx+1),
-			Title:      "Template request step",
-			URL:        reqURL,
-			StatusCode: rsp.StatusCode,
-			Snippet:    snippetFromResponse(rsp, 220),
-			Notes:      fmt.Sprintf("matched=%t%s", matched, payloadNote),
-		})
-
-		if !matched {
-			return types.Finding{}, false
-		}
-	}
-
-	return types.Finding{
+	snippet := snippetFromResponse(rsp, 240)
+	return []types.Finding{{
 		VulnerabilityID: p.spec.ID,
-		Severity:        p.spec.Info.Severity,
-		Description:     p.spec.Info.Description,
-		Remediation:     p.spec.Info.Remediation,
-		Request:         types.ScanRequest{URL: ep.URL, Method: http.MethodGet},
-		Verification:    types.Verification{Status: "suspected", Confidence: 0.8, Method: "yaml-template"},
-		Evidence:        allEvidence,
-	}, true
+		Severity:        p.spec.Severity,
+		Description:     p.spec.Description,
+		Remediation:     p.spec.Remediation,
+		Request: types.ScanRequest{
+			URL:     u,
+			Method:  p.spec.Request.Method,
+			Headers: p.spec.Request.Headers,
+		},
+		HTTPResponse: rsp.Body,
+		Verification: types.Verification{Status: "suspected", Confidence: 0.75, Method: "template"},
+		Evidence: []types.Evidence{{
+			URL:        u,
+			StatusCode: rsp.StatusCode,
+			Snippet:    snippet,
+			Notes:      "template-match:" + p.spec.ID,
+		}},
+	}}, nil, nil
 }
 
-// ---------------------------------------------------------------------------
-// Payload generation
-// ---------------------------------------------------------------------------
-
-// generatePayloadCombos produces one map[varName]value per iteration.
-// Returns a slice containing a single empty map when there are no payloads,
-// so the caller can always range over the result uniformly.
-func generatePayloadCombos(payloads map[string][]string, attack string) []map[string]string {
-	if len(payloads) == 0 {
-		return []map[string]string{{}}
-	}
-
-	names := make([]string, 0, len(payloads))
-	for k := range payloads {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-
-	switch strings.ToLower(strings.TrimSpace(attack)) {
-	case "batteringram":
-		// All payload variables receive the same value, iterated from the first list.
-		first := payloads[names[0]]
-		combos := make([]map[string]string, len(first))
-		for i, v := range first {
-			m := make(map[string]string, len(names))
-			for _, n := range names {
-				m[n] = v
-			}
-			combos[i] = m
-		}
-		return combos
-
-	case "pitchfork":
-		// Parallel iteration — shortest list determines length.
-		minLen := len(payloads[names[0]])
-		for _, n := range names {
-			if len(payloads[n]) < minLen {
-				minLen = len(payloads[n])
-			}
-		}
-		combos := make([]map[string]string, minLen)
-		for i := 0; i < minLen; i++ {
-			m := make(map[string]string, len(names))
-			for _, n := range names {
-				m[n] = payloads[n][i]
-			}
-			combos[i] = m
-		}
-		return combos
-
-	case "clusterbomb":
-		// Cartesian product of all payload lists.
-		combos := []map[string]string{{}}
-		for _, n := range names {
-			var next []map[string]string
-			for _, combo := range combos {
-				for _, v := range payloads[n] {
-					newCombo := make(map[string]string, len(combo)+1)
-					for k, val := range combo {
-						newCombo[k] = val
-					}
-					newCombo[n] = v
-					next = append(next, newCombo)
-				}
-			}
-			combos = next
-		}
-		return combos
-
-	default:
-		// Auto-select: batteringram for single list, pitchfork for multiple.
-		if len(names) == 1 {
-			return generatePayloadCombos(payloads, "batteringram")
-		}
-		return generatePayloadCombos(payloads, "pitchfork")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Matcher evaluation (pre-compiled, supports negative)
-// ---------------------------------------------------------------------------
-
-func evalMatchersPrecomp(matchers []precompiledMatcher, condition string, rsp *httpx.Response) bool {
-	if len(matchers) == 0 {
+// evaluate applies the matcher list to the response, honouring
+// matchers_condition (and|or). Empty matcher list is a non-match.
+func (p *TemplatePlugin) evaluate(rsp *httpx.Response) bool {
+	if rsp == nil || len(p.matchers) == 0 {
 		return false
 	}
-	cond := strings.ToLower(strings.TrimSpace(condition))
-	if cond == "" {
-		cond = "or"
-	}
-
-	results := make([]bool, len(matchers))
-	for i, m := range matchers {
-		results[i] = evalMatcherPrecomp(m, rsp)
-	}
-
-	if cond == "and" {
-		for _, r := range results {
-			if !r {
-				return false
-			}
-		}
-		return true
-	}
-	for _, r := range results {
-		if r {
-			return true
-		}
-	}
-	return false
-}
-
-func evalMatcherPrecomp(m precompiledMatcher, rsp *httpx.Response) bool {
-	if rsp == nil {
-		return false
-	}
-	part := strings.ToLower(strings.TrimSpace(m.orig.Part))
-	if part == "" {
-		part = "body"
-	}
-
-	var result bool
-	switch strings.ToLower(strings.TrimSpace(m.orig.Type)) {
-	case "status":
-		for _, s := range m.orig.Status {
-			if rsp.StatusCode == s {
-				result = true
-				break
-			}
-		}
-	case "word":
-		// Use extended evaluator when condition or case-insensitive set,
-		// otherwise fall back to the simple "any" semantics for compat.
-		if m.orig.Condition != "" || m.orig.CaseInsensitive {
-			// Extended matcher honours `part: all` as well.
-			extResp := responsePartAware(rsp, part)
-			result = evalWordsExtendedOnString(m.orig.Words, m.orig.Condition, m.orig.CaseInsensitive, extResp)
-		} else {
-			hay := responsePart(rsp, part)
-			for _, w := range m.orig.Words {
-				if w != "" && strings.Contains(hay, w) {
-					result = true
-					break
-				}
-			}
-		}
-	case "regex":
-		hay := responsePartAware(rsp, part)
-		if strings.EqualFold(strings.TrimSpace(m.orig.Condition), "and") {
-			// AND across regex patterns
-			allOk := len(m.regexps) > 0
-			for _, re := range m.regexps {
-				if re == nil || !re.MatchString(hay) {
-					allOk = false
-					break
-				}
-			}
-			result = allOk
-		} else {
-			for _, re := range m.regexps {
-				if re != nil && re.MatchString(hay) {
-					result = true
-					break
-				}
-			}
-		}
-	case "binary":
-		// Nuclei-compat: hex-encoded byte-pattern matcher.
-		result = evalBinaryMatcher(m.orig.Binary, m.orig.Condition, part, rsp)
-	case "dsl":
-		// Nuclei-compat: expression language matcher.
-		result = evalDSL(m.orig.DSL, m.orig.Condition, rsp)
-	}
-
-	if m.orig.Negative {
-		return !result
-	}
-	return result
-}
-
-// responsePartAware dispatches to responsePartExtended (defined in
-// nuclei_compat.go) when the part is one of the extended values
-// ("all", "request"), and falls back to the base responsePart otherwise.
-// Keeping this wrapper here avoids having to change every existing caller.
-func responsePartAware(rsp *httpx.Response, part string) string {
-	p := strings.ToLower(strings.TrimSpace(part))
-	if p == "all" || p == "request" {
-		return responsePartExtended(rsp, p)
-	}
-	return responsePart(rsp, part)
-}
-
-// evalWordsExtendedOnString is a thin wrapper matching the signature
-// evalMatcherPrecomp expects. Delegates to evalWordsExtended in
-// nuclei_compat.go by reconstructing the walk on the already-extracted
-// haystack; it duplicates the loop to avoid a second responsePart call.
-func evalWordsExtendedOnString(words []string, condition string, caseInsensitive bool, hay string) bool {
-	if len(words) == 0 {
-		return false
-	}
-	if caseInsensitive {
-		hay = strings.ToLower(hay)
-	}
-	andMode := strings.EqualFold(strings.TrimSpace(condition), "and")
-	for _, w := range words {
-		if w == "" {
-			continue
-		}
-		needle := w
-		if caseInsensitive {
-			needle = strings.ToLower(needle)
-		}
-		found := strings.Contains(hay, needle)
-		if andMode && !found {
+	and := strings.EqualFold(strings.TrimSpace(p.spec.Condition), "and")
+	for _, m := range p.matchers {
+		ok := evalMatcher(m, rsp)
+		if and && !ok {
 			return false
 		}
-		if !andMode && found {
+		if !and && ok {
 			return true
 		}
 	}
-	return andMode
+	return and
 }
 
-// ---------------------------------------------------------------------------
-// Extractor execution
-// ---------------------------------------------------------------------------
-
-func runExtractor(ext precompiledExtractor, rsp *httpx.Response) (string, bool) {
-	if rsp == nil || ext.re == nil {
-		return "", false
-	}
-	part := strings.ToLower(strings.TrimSpace(ext.orig.Part))
-	if part == "" {
-		part = "body"
-	}
-	hay := responsePart(rsp, part)
-
-	switch strings.ToLower(strings.TrimSpace(ext.orig.Type)) {
+func evalMatcher(m compiledMatcher, rsp *httpx.Response) bool {
+	switch m.kind {
+	case "status":
+		for _, s := range m.status {
+			if rsp.StatusCode == s {
+				return true
+			}
+		}
+		return false
+	case "word":
+		hay := responsePart(rsp, m.part)
+		for _, w := range m.words {
+			if w != "" && strings.Contains(hay, w) {
+				return true
+			}
+		}
+		return false
 	case "regex":
-		matches := ext.re.FindStringSubmatch(hay)
-		if matches == nil {
-			return "", false
+		hay := responsePart(rsp, m.part)
+		for _, re := range m.regex {
+			if re != nil && re.MatchString(hay) {
+				return true
+			}
 		}
-		group := ext.orig.Group
-		if group < 0 || group >= len(matches) {
-			group = 0
-		}
-		return matches[group], true
+		return false
 	}
-	return "", false
+	return false
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-func buildRequestURL(base *url.URL, spec TemplateRequest, vars map[string]string) (string, error) {
-	path := interpolate(spec.Path, vars)
-	rel, err := url.Parse(path)
-	if err != nil {
-		return "", err
-	}
-	u := base.ResolveReference(rel)
-	if len(spec.Params) > 0 {
-		q := u.Query()
-		for k, v := range spec.Params {
-			q.Set(k, interpolate(v, vars))
-		}
-		u.RawQuery = q.Encode()
-	}
-	return u.String(), nil
-}
 
 func responsePart(rsp *httpx.Response, part string) string {
 	if part == "header" {
@@ -815,14 +410,6 @@ func responsePart(rsp *httpx.Response, part string) string {
 	return string(rsp.Body)
 }
 
-func interpolate(s string, vars map[string]string) string {
-	out := s
-	for k, v := range vars {
-		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
-	}
-	return out
-}
-
 func snippetFromResponse(rsp *httpx.Response, max int) string {
 	if rsp == nil || len(rsp.Body) == 0 {
 		return ""
@@ -832,11 +419,4 @@ func snippetFromResponse(rsp *httpx.Response, max int) string {
 		return body
 	}
 	return body[:max]
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

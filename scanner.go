@@ -28,7 +28,7 @@ import (
         "github.com/Zer0Daemon/tachyon/types"
 )
 
-func RunScanner(ctx context.Context, target string, outputFormat string, threads int, timeout time.Duration, rps float64, maxRequests int64, signaturePaths string, enableSearchsploit bool) error {
+func RunScanner(ctx context.Context, target string, outputFormat string, threads int, timeout time.Duration, rps float64, maxRequests int64, templatePaths string, enableSearchsploit bool) error {
         cfg := config.RuntimeConfig{
                 Target:       target,
                 Output:       outputFormat,
@@ -36,7 +36,7 @@ func RunScanner(ctx context.Context, target string, outputFormat string, threads
                 Timeout:      timeout,
                 RPS:          rps,
                 MaxRequests:  maxRequests,
-                Signatures:   signaturePaths,
+                Templates:    templatePaths,
                 Searchsploit: enableSearchsploit,
         }
         return RunScannerWithConfig(ctx, cfg)
@@ -86,6 +86,15 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 Retries:         cfg.Retries,
                 RetryDelay:      cfg.RetryDelay,
                 Debug:           cfg.Verbose,
+                Politeness: httpx.PolitenessOptions{
+                        JitterFraction: cfg.JitterFraction,
+                        PerHostMaxConc: cfg.PerHostConcurrency,
+                        ErrorRateLimit: cfg.ErrorRateLimit,
+                        BadStreakLimit: cfg.BadStreakLimit,
+                        Cooldown:       cfg.Cooldown,
+                        LatencySlow:    cfg.LatencySlow,
+                        MaxIntervalMul: cfg.MaxIntervalMul,
+                },
         })
         if err != nil {
                 return err
@@ -183,9 +192,9 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
                 checks.NewCookieFlags(),
                 checks.NewJWTCheck(),
         }
-        if strings.TrimSpace(cfg.Signatures) != "" {
-                paths := strings.Split(cfg.Signatures, ",")
-                plugins, err := checks.LoadSignaturePlugins(paths)
+        if strings.TrimSpace(cfg.Templates) != "" {
+                paths := strings.Split(cfg.Templates, ",")
+                plugins, err := checks.LoadTemplatePlugins(paths)
                 if err != nil {
                         return err
                 }

@@ -31,11 +31,20 @@ type Options struct {
 	// MaxBodyBytes bounds memory usage for evidence capture.
 	MaxBodyBytes int64
 
-	// RateLimitRPS: global token bucket rate (0 disables).
+	// RateLimitRPS: global token bucket rate (0 disables). Sets the
+	// FASTEST pacing the adaptive politeness controller is allowed
+	// to use; the controller can only stretch this interval, never
+	// shrink it. So RateLimitRPS continues to bound peak request rate
+	// while adaptive logic adds slowdowns on top.
 	RateLimitRPS float64
 
 	// MaxRequests: total request budget for this client (0 disables).
 	MaxRequests int64
+
+	// Politeness lets the caller tune adaptive pacing (jitter, per-host
+	// concurrency cap, AIMD recovery, error-rate window, cooldown).
+	// A zero value falls back to defaults — see defaultPolitenessOptions.
+	Politeness PolitenessOptions
 
 	ForceIPv4      bool
 	ForceIPv6      bool
@@ -83,7 +92,7 @@ type Options struct {
 type Client struct {
 	httpClient   *http.Client
 	maxBody      int64
-	rl           *rateLimiter
+	pol          *politeness
 	budget       *requestBudget
 	userAgent    string
 	headers      map[string]string
@@ -223,9 +232,9 @@ func New(opts Options) (*Client, error) {
 	if c.headers == nil {
 		c.headers = map[string]string{}
 	}
-	if opts.RateLimitRPS > 0 {
-		c.rl = newRateLimiter(opts.RateLimitRPS)
-	}
+	polOpts := opts.Politeness
+	polOpts.BaseRPS = opts.RateLimitRPS
+	c.pol = newPoliteness(polOpts)
 	if opts.MaxRequests > 0 {
 		c.budget = newRequestBudget(opts.MaxRequests)
 	}
@@ -496,22 +505,52 @@ type rawResp struct {
 }
 
 func (c *Client) sendOnce(ctx context.Context, req *http.Request) (*rawResp, error) {
-	if c.rl != nil {
-		if err := c.rl.Wait(ctx); err != nil {
-			return nil, err
-		}
+	host := requestHost(req)
+	release, err := c.pol.Wait(ctx, host)
+	if err != nil {
+		return nil, err
 	}
+	defer release()
 	if c.budget != nil {
 		if err := c.budget.Take(ctx); err != nil {
 			return nil, err
 		}
 	}
+	start := time.Now()
 	rsp, err := c.httpClient.Do(req)
+	latency := time.Since(start)
+
+	// Observe regardless of success — network errors and transient
+	// failures both feed the adaptive controller.
+	status := 0
+	var retryAfter time.Duration
+	if rsp != nil {
+		status = rsp.StatusCode
+		if rsp.Header != nil {
+			if d, ok := parseRetryAfter(rsp.Header.Get("Retry-After")); ok {
+				retryAfter = d
+			}
+		}
+	}
+	c.pol.Observe(host, status, latency, err, retryAfter)
+
 	if err != nil {
 		return nil, err
 	}
 	c.reqTotal.Add(1)
 	return &rawResp{raw: rsp}, nil
+}
+
+// requestHost returns the host (host:port) of the request URL, lowercased.
+// Falls back to the Host header / req.Host when URL.Host is empty.
+func requestHost(req *http.Request) string {
+	if req == nil {
+		return ""
+	}
+	if req.URL != nil && req.URL.Host != "" {
+		return canonicalHost(req.URL.Host)
+	}
+	return canonicalHost(req.Host)
 }
 
 // Requests returns the total number of successful HTTP round-trips

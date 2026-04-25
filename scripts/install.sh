@@ -183,7 +183,7 @@ fi
 # ---- config dir ----
 install -d -m 0755 /etc/tachyon
 install -d -m 0755 /etc/tachyon/scope
-install -d -m 0755 /etc/tachyon/signatures
+install -d -m 0755 /etc/tachyon/templates
 
 # Copy example scope file if it exists in source.
 if [[ -f "$SOURCE_DIR/examples/scope-example.yaml" ]]; then

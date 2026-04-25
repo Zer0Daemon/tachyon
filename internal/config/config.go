@@ -24,7 +24,7 @@ type RuntimeConfig struct {
 	OutputFile   string
 	RPS         float64
 	MaxRequests int64
-	Signatures  string
+	Templates   string
 	DiscoveryDB string
 	Searchsploit bool
 
@@ -179,6 +179,34 @@ type RuntimeConfig struct {
 	// RetryDelay is the base delay for exponential backoff between
 	// retries; actual wait is `base * 2^attempt ± 25% jitter`.
 	RetryDelay time.Duration
+
+	// Politeness — adaptive per-host pacing. These tune how aggressively
+	// the scanner backs off when the target shows signs of stress (high
+	// latency, 429/5xx, network errors). They never increase total
+	// request volume; they only stretch inter-request timing.
+	//
+	//   PerHostConcurrency  Max simultaneous in-flight requests to a single
+	//                       host. 0 = unlimited (concurrency bounded only
+	//                       by --threads).
+	//   JitterFraction      ±N% randomisation on each inter-request wait,
+	//                       in [0, 0.5]. 0.25 means ±25%.
+	//   ErrorRateLimit      Failure ratio (sliding window) above which the
+	//                       controller bumps pacing even on a successful
+	//                       request. 0..1.
+	//   BadStreakLimit      Consecutive 429/5xx/network-errors that trigger
+	//                       a cooldown. 0 disables streak-based cooldown.
+	//   Cooldown            Cooldown duration entered after BadStreakLimit
+	//                       hard failures.
+	//   LatencySlow         Round-trip threshold above which a response is
+	//                       a soft slowdown signal.
+	//   MaxIntervalMul      Cap on adaptive growth — interval ≤ base × this.
+	PerHostConcurrency int
+	JitterFraction     float64
+	ErrorRateLimit     float64
+	BadStreakLimit     int
+	Cooldown           time.Duration
+	LatencySlow        time.Duration
+	MaxIntervalMul     float64
 }
 
 type stringList []string
@@ -227,7 +255,7 @@ func ParseArgs(args []string) (RuntimeConfig, error) {
 	fs.StringVar(&cfg.OutputFile, "output-file", "", "")
 	fs.Float64Var(&cfg.RPS, "rps", 0, "")
 	fs.Int64Var(&cfg.MaxRequests, "max-requests", 0, "")
-	fs.StringVar(&cfg.Signatures, "signatures", "", "")
+	fs.StringVar(&cfg.Templates, "templates", "", "")
 	fs.StringVar(&cfg.DiscoveryDB, "discovery-db", "", "")
 	fs.StringVar(&cfg.DiscoveryDB, "wordlist", "", "")
 	fs.StringVar(&cfg.Cookie, "cookie", "", "")
@@ -685,6 +713,33 @@ func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
 		*target = value
 	}
 
+	// Politeness defaults — applied after the per-profile switch
+	// only when the field is still zero, so explicit user overrides
+	// (e.g. --jitter / --per-host-concurrency, when added) win.
+	politenessFor := func(perHostConc int, jitter float64, errRate float64, streak int, cd time.Duration, latency time.Duration, maxMul float64) {
+		if cfg.PerHostConcurrency == 0 {
+			cfg.PerHostConcurrency = perHostConc
+		}
+		if cfg.JitterFraction == 0 {
+			cfg.JitterFraction = jitter
+		}
+		if cfg.ErrorRateLimit == 0 {
+			cfg.ErrorRateLimit = errRate
+		}
+		if cfg.BadStreakLimit == 0 {
+			cfg.BadStreakLimit = streak
+		}
+		if cfg.Cooldown == 0 {
+			cfg.Cooldown = cd
+		}
+		if cfg.LatencySlow == 0 {
+			cfg.LatencySlow = latency
+		}
+		if cfg.MaxIntervalMul == 0 {
+			cfg.MaxIntervalMul = maxMul
+		}
+	}
+
 	switch cfg.Profile {
 	case "stealth":
 		if cfg.Threads == 50 {
@@ -708,6 +763,9 @@ func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
 		// XSS verification have nothing to operate on — force off.
 		setIfUnset("chain", &cfg.Chain, false)
 		setIfUnset("headless", &cfg.Headless, false)
+		// Maximum politeness: serialised per host, heavy jitter, react
+		// fast to any sign the target is unhappy.
+		politenessFor(1, 0.40, 0.15, 2, 30*time.Second, 5*time.Second, 32)
 	case "polite":
 		if cfg.Threads == 50 {
 			cfg.Threads = 15
@@ -731,6 +789,9 @@ func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
 		// so keep both off.
 		setIfUnset("chain", &cfg.Chain, false)
 		setIfUnset("headless", &cfg.Headless, false)
+		// Conservative concurrency cap (2 in-flight per host) and a
+		// long-ish cooldown — the engagement target is shared infra.
+		politenessFor(2, 0.30, 0.20, 3, 15*time.Second, 4*time.Second, 24)
 	case "normal", "balanced":
 		if cfg.Threads == 50 {
 			cfg.Threads = 50
@@ -748,6 +809,9 @@ func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
 		cfg.EmailHarvest = true
 		setIfUnset("chain", &cfg.Chain, false)
 		setIfUnset("headless", &cfg.Headless, false)
+		// Default balanced posture: 8 in-flight per host, ±25% jitter,
+		// ~5s cooldown after 3 hard failures.
+		politenessFor(8, 0.25, 0.30, 3, 5*time.Second, 3*time.Second, 16)
 	case "aggressive":
 		if cfg.Threads == 50 {
 			cfg.Threads = 150
@@ -770,6 +834,10 @@ func applyProfileDefaults(cfg *RuntimeConfig, explicitlySet map[string]bool) {
 		// user flags still win.
 		setIfUnset("chain", &cfg.Chain, true)
 		setIfUnset("headless", &cfg.Headless, true)
+		// Even on disposable targets we still respect 429/5xx — the
+		// scanner is allowed to push hard, but adapt fast when the
+		// target signals stress so we don't waste budget on errors.
+		politenessFor(32, 0.15, 0.40, 5, 3*time.Second, 2*time.Second, 12)
 	// ---- legacy name: `safe` now aliases to stealth ----
 	case "safe":
 		cfg.Profile = "stealth"

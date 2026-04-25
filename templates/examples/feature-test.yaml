@@ -1,0 +1,45 @@
+templates:
+
+  # Status + regex, combined with `and` — typical fingerprint check.
+  - id: TEST-STATUS-AND-REGEX
+    name: httpbin fingerprint
+    severity: INFO
+    description: Confirms /get returns 200 and the expected JSON shape.
+    request:
+      method: GET
+      path: /get
+    matchers_condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: regex
+        part: body
+        regex:
+          - '"url":\s*"https?://[^"]+'
+
+  # Word matcher against a body — simplest form. Default condition is `or`.
+  - id: TEST-WORD-BODY
+    name: Body word match
+    severity: LOW
+    request:
+      method: GET
+      path: /get
+    matchers:
+      - type: word
+        part: body
+        words:
+          - "origin"
+          - "headers"
+
+  # Header word matcher.
+  - id: TEST-HEADER-WORD
+    name: Header word match
+    severity: INFO
+    request:
+      method: GET
+      path: /get
+    matchers:
+      - type: word
+        part: header
+        words:
+          - "Content-Type"

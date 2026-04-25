@@ -414,6 +414,7 @@
     <div class="group-label">Discovery</div>
     <a href="#crawler">Crawler</a>
     <a href="#detection">Detection Extensions</a>
+    <a href="#templates">Tachyon Templates</a>
 
     <div class="group-label">Auth</div>
     <a href="#global-auth">Global Auth Headers</a>
@@ -676,12 +677,13 @@ tachyon --target https://example.com --crawl-level 4</pre>
     <h2 class="section-title"><span class="section-icon">🔍</span>Detection Extensions</h2>
 
     <div class="flag-card">
-      <div><span class="flag-name">--signatures &lt;paths&gt;</span></div>
-      <div class="flag-desc">Loads additional YAML signature/template packs. Accepts comma-separated file paths, directory paths, or glob patterns. Tachyon supports Nuclei-template compatibility — see <code>docs/NUCLEI_COMPAT.md</code>.</div>
+      <div><span class="flag-name">--templates &lt;paths&gt;</span></div>
+      <div class="flag-desc">Loads additional <a href="#templates">Tachyon Template</a> YAML packs. Accepts a comma-separated list of file paths, directory paths, or glob patterns. Each template is one HTTP request plus a list of matchers (<code>status</code> / <code>word</code> / <code>regex</code>). Template traffic reuses the scanner's HTTP client, so auth, retries, and rate limits apply automatically.</div>
       <div class="use-case"><strong>Use case:</strong> Organization-specific checks, recently-disclosed CVEs not yet in core, client-specific vulnerability patterns.</div>
-      <pre>tachyon --target https://example.com --signatures ./my-checks.yaml
-tachyon --target https://example.com --signatures ./signatures/custom/
-tachyon --target https://example.com --signatures ./corp-checks.yaml,./cve-2024/</pre>
+      <pre>tachyon --target https://example.com --templates ./my-checks.yaml
+tachyon --target https://example.com --templates ./templates/custom/
+tachyon --target https://example.com --templates ./corp-checks.yaml,./cve-2024/</pre>
+      <div class="use-case" style="border-left-color:var(--accent2)"><strong>Full reference:</strong> see <a href="#templates">Tachyon Templates</a> for the schema, matcher reference, full example, best practices, and common mistakes.</div>
     </div>
 
     <div class="flag-card">
@@ -748,6 +750,400 @@ tachyon --target https://example.com --mutate on
 tachyon --target https://example.com --mutate high
 <span class="comment"># Equivalent — split flag form</span>
 tachyon --target https://example.com --mutate on --mutate-level high</pre>
+    </div>
+  </section>
+
+  <!-- ══════════════════════════════════════════════
+       TACHYON TEMPLATES
+  ══════════════════════════════════════════════ -->
+  <section class="section" id="templates">
+    <h2 class="section-title"><span class="section-icon">📄</span>Tachyon Templates</h2>
+
+    <p style="color:var(--muted);font-size:14px;margin-bottom:20px">
+      Tachyon Templates are user-authored YAML checks. Each template is
+      <strong>one HTTP request</strong> plus a list of matchers that decide
+      whether the response counts as a finding. The format is deliberately
+      small — no DSL, no payload fuzzing, no multi-step chains — so
+      templates stay readable and review friendly.
+    </p>
+
+    <!-- ───── Overview ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Overview</span></div>
+      <div class="flag-desc">
+        A template adds a single extra check to every Phase 1 endpoint. On
+        match, Tachyon emits a finding using the template's <code>id</code>,
+        <code>severity</code>, and <code>description</code>, with the
+        response snippet attached as evidence.
+        <br/><br/>
+        <strong>Use a template when:</strong>
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li>You need a one-shot check against a known path (a CVE probe,
+              a leaked admin panel, a version-disclosure URL).</li>
+          <li>The decision is expressible as status/word/regex against the
+              response.</li>
+          <li>You want the check to inherit auth, rate limiting, retries,
+              and scope without writing Go code.</li>
+        </ul>
+        <strong>Prefer a built-in check when:</strong>
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li>The logic is generic across targets (SQLi, XSS, traversal).</li>
+          <li>You need payload mutation, differential comparison, time
+              analysis, or multi-request state — none of that is in the
+              template format.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ───── Schema ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Template structure</span></div>
+      <div class="flag-desc">
+        <strong>Top-level fields</strong>
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><code>id</code> — <strong>required.</strong> Stable identifier
+              used as the finding's <code>VulnerabilityID</code>
+              (e.g. <code>CVE-2024-12345</code> or
+              <code>ACME-ADMIN-EXPOSED</code>).</li>
+          <li><code>name</code> — short title. Defaults to <code>id</code>
+              if omitted.</li>
+          <li><code>severity</code> — one of
+              <code>INFO</code>, <code>LOW</code>, <code>MEDIUM</code>,
+              <code>HIGH</code>, <code>CRITICAL</code>. Defaults to
+              <code>INFO</code>.</li>
+          <li><code>description</code> — longer explanation. Shown in
+              reports. Defaults to <code>name</code>.</li>
+          <li><code>remediation</code> — optional fix guidance. Shown in
+              the pentest report.</li>
+          <li><code>request</code> — required block, see below.</li>
+          <li><code>matchers</code> — required non-empty list.</li>
+          <li><code>matchers_condition</code> — <code>and</code> or
+              <code>or</code>. Defaults to <code>or</code>.</li>
+        </ul>
+        <br/>
+        <strong>Request block</strong>
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><code>method</code> — HTTP method. Defaults to <code>GET</code>.</li>
+          <li><code>path</code> — <strong>required.</strong> Resolved as a
+              relative URL against the scan target (see
+              <em>Path resolution</em> below).</li>
+          <li><code>headers</code> — optional map of extra request headers.
+              Auth headers from the CLI are still merged by the HTTP
+              client; templates should add only check-specific headers
+              (e.g. <code>X-Original-URL: /admin</code>).</li>
+        </ul>
+        <br/>
+        <strong>Matcher fields</strong>
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><code>type</code> — <code>status</code>, <code>word</code>,
+              or <code>regex</code>.</li>
+          <li><code>part</code> — <code>body</code> or <code>header</code>.
+              Defaults to <code>body</code>. Applies to word/regex only;
+              <code>status</code> ignores it.</li>
+          <li><code>status</code> — list of acceptable HTTP status codes.
+              Only for <code>type: status</code>.</li>
+          <li><code>words</code> — list of substrings. Only for
+              <code>type: word</code>. Match is case-sensitive; for
+              case-insensitive matching use <code>regex</code> with
+              <code>(?i)</code>.</li>
+          <li><code>regex</code> — list of RE2 patterns. Only for
+              <code>type: regex</code>. Compiled once at load time;
+              invalid patterns cause the template to fail to load.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ───── Full example ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Full example</span></div>
+      <div class="flag-desc">
+        A complete template detecting an exposed admin panel. All matchers
+        must hit (<code>matchers_condition: and</code>): status 200, both
+        marker words on the page, <em>and</em> the server header hint.
+      </div>
+      <pre><span class="comment"># templates/admin-panel.yaml</span>
+templates:
+  - id: ACME-ADMIN-PANEL
+    name: Exposed ACME admin panel
+    severity: HIGH
+    description: |
+      /admin/ returns the authenticated admin console markup without
+      requiring a login. The panel exposes user and role management.
+    remediation: |
+      Move the admin UI behind authentication middleware; do not rely
+      on JavaScript-side redirects to gate it.
+    request:
+      method: GET
+      path: /admin/
+      headers:
+        X-Forwarded-For: 127.0.0.1
+    matchers_condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        words:
+          - "Admin Console"
+          - "User Management"
+      - type: regex
+        part: header
+        regex:
+          - '(?i)Server:\s*AcmeApp/'</pre>
+      <div class="use-case">
+        <strong>What happens at scan time:</strong> For every Phase 1
+        endpoint (the target plus whatever D-001 discovery surfaces),
+        Tachyon issues one <code>GET /admin/</code>, evaluates the three
+        matchers against the response, and emits a <code>HIGH</code>
+        finding tagged <code>ACME-ADMIN-PANEL</code> on a hit.
+      </div>
+    </div>
+
+    <!-- ───── Matcher types ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Matcher types</span></div>
+      <div class="flag-desc">
+        Three matcher types, intentionally.
+        <br/><br/>
+        <strong><code>type: status</code></strong> — the response status
+        code equals any value in the list.
+      </div>
+      <pre>- type: status
+  status: [200, 301, 302]
+<span class="comment"># Hits on 200, 301, or 302. Ignores `part`.</span></pre>
+      <div class="flag-desc">
+        <strong><code>type: word</code></strong> — any <code>words</code>
+        entry is a substring of the selected part. Case-sensitive.
+      </div>
+      <pre>- type: word
+  part: body
+  words:
+    - "phpMyAdmin"
+    - "Welcome to phpMyAdmin"
+<span class="comment"># Hits if either string appears anywhere in the body.</span>
+
+- type: word
+  part: header
+  words:
+    - "X-Powered-By: PHP/5"
+<span class="comment"># Header block is serialized "Key: value\n" lines before matching.</span></pre>
+      <div class="flag-desc">
+        <strong><code>type: regex</code></strong> — any pattern in the
+        <code>regex</code> list matches the selected part. Patterns use
+        Go's RE2 syntax (no lookaround, no backreferences).
+      </div>
+      <pre>- type: regex
+  part: body
+  regex:
+    - '&quot;version&quot;\s*:\s*&quot;1\.(0|1)\.\d+&quot;'
+    - '(?i)apache/2\.4\.(4[0-9]|50)\b'
+<span class="comment"># Case-insensitive: prefix the pattern with (?i).</span></pre>
+      <div class="use-case">
+        <strong>Combining matchers:</strong> <code>matchers_condition: or</code>
+        (default) fires on the first match; <code>and</code> requires every
+        matcher to match. Use <code>and</code> for precise fingerprints and
+        <code>or</code> for fallback patterns.
+      </div>
+    </div>
+
+    <!-- ───── Path resolution ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Path resolution &amp; variables</span></div>
+      <div class="flag-desc">
+        Tachyon Templates do <strong>not</strong> currently support
+        variable interpolation — there is no <code>{{BaseURL}}</code>,
+        <code>{{Hostname}}</code>, or payload substitution. Instead, the
+        <code>path</code> field is resolved as a relative URL against the
+        scan target (<code>--target</code>), so the same template works
+        unchanged against any target host:
+      </div>
+      <pre><span class="comment"># --target https://app.example.com/portal/</span>
+request:
+  path: /admin/       <span class="comment">→ https://app.example.com/admin/</span>
+request:
+  path: config.json   <span class="comment">→ https://app.example.com/portal/config.json</span>
+request:
+  path: ?debug=1      <span class="comment">→ https://app.example.com/portal/?debug=1</span></pre>
+      <div class="use-case">
+        <strong>Rule of thumb:</strong> write <code>path</code> the same
+        way you would in a browser URL bar — leading <code>/</code> for
+        absolute-path-on-host, no leading slash to keep the target's
+        path prefix. Never embed a scheme/host; templates are meant to
+        be host-agnostic.
+      </div>
+    </div>
+
+    <!-- ───── Execution behaviour ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Execution behaviour</span></div>
+      <div class="flag-desc">
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><strong>One request per template, per endpoint.</strong>
+              No loops, no payload iteration, no follow-up steps.</li>
+          <li><strong>Runs in Phase 1</strong> alongside host-level
+              recon checks — after wordlist discovery (D-001) but
+              before Phase 2 active vuln checks.</li>
+          <li><strong>Shared HTTP client.</strong> Template traffic
+              flows through the same <code>httpx.Client</code> as
+              built-in checks, so <code>--rps</code>,
+              <code>--max-requests</code>, <code>--retries</code>,
+              <code>--useproxy</code>, <code>--useragent</code>,
+              <code>--bearer-token</code>, cookies, and scope
+              restrictions all apply automatically.</li>
+          <li><strong>Auto-auth</strong> (<code>--login-url</code>) is
+              honoured: templates run after the login flow completes
+              and see rotated JWT / cookie state.</li>
+          <li><strong>Failure is silent.</strong> Transport errors,
+              timeouts, or non-response from the target cause the
+              template to skip that endpoint rather than fail the
+              scan.</li>
+          <li><strong>Findings carry</strong>
+              <code>Verification: {Method: "template", Confidence: 0.75, Status: "suspected"}</code>
+              and a <code>template-match:&lt;id&gt;</code> note on the
+              evidence snippet.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ───── Best practices ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Best practices</span></div>
+      <div class="flag-desc">
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><strong>Pair two signals with <code>and</code>.</strong>
+              A single word match fires on any page that happens to
+              contain the string; combining status + word (or word +
+              header regex) kills most false positives cheaply.</li>
+          <li><strong>Anchor regex patterns.</strong> Prefer
+              <code>Server:\s*Apache/2\.4</code> over <code>Apache</code>.
+              Loose patterns are the main source of noisy templates.</li>
+          <li><strong>Pick severity honestly.</strong> Use <code>INFO</code>
+              for fingerprints and disclosures with no direct security
+              impact. Reserve <code>HIGH</code>/<code>CRITICAL</code>
+              for findings a reviewer would act on the same day.</li>
+          <li><strong>Use a namespaced <code>id</code>.</strong>
+              <code>ACME-ADMIN-EXPOSED</code>, <code>CVE-2024-12345</code>,
+              or <code>BB-H1-482</code> — not <code>admin</code> or
+              <code>test</code>. The id shows up in reports, SARIF, and
+              CI pipelines.</li>
+          <li><strong>Keep templates single-purpose.</strong> If you
+              find yourself wanting four matchers joined by
+              <code>or</code>, split them into four templates with
+              distinct ids — clearer reports, easier to tune.</li>
+          <li><strong>Write a useful <code>remediation</code>.</strong>
+              Pentest-format reports embed it verbatim; a one-line fix
+              step saves the reviewer a trip to the ticket tracker.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ───── Common mistakes ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">Common mistakes</span></div>
+      <div class="flag-desc">
+        <ul style="margin:8px 0 0 16px;font-size:13px;color:var(--muted)">
+          <li><strong>Absolute URL in <code>path</code>.</strong> Writing
+              <code>path: https://example.com/admin</code> breaks
+              host-agnosticism — the template only works against that
+              exact host. Use <code>path: /admin</code>.</li>
+          <li><strong>Expecting <code>{{BaseURL}}</code> to interpolate.</strong>
+              It does not. Any <code>{{...}}</code> in a path or body
+              is sent verbatim.</li>
+          <li><strong>Matching <code>200</code> alone.</strong> Most
+              servers return 200 for the homepage; status 200 without a
+              body/header companion matches every endpoint. Combine
+              with a body/header signal under <code>matchers_condition: and</code>.</li>
+          <li><strong>Overly broad regex.</strong> Patterns like
+              <code>admin</code> or <code>error</code> match nearly every
+              page. Anchor to a specific framing: <code>&lt;title&gt;Admin Console&lt;/title&gt;</code>,
+              <code>X-Admin-UI: enabled</code>.</li>
+          <li><strong>Case-insensitive words.</strong>
+              <code>type: word</code> is always case-sensitive. For
+              case-folding, switch to <code>type: regex</code> with a
+              leading <code>(?i)</code>.</li>
+          <li><strong>Lookaround / backreferences in regex.</strong> Go's
+              RE2 rejects <code>(?=...)</code>, <code>(?!...)</code>, and
+              <code>\1</code>. Template loading fails loudly if the
+              pattern won't compile.</li>
+          <li><strong>Forgetting <code>matchers_condition: and</code>.</strong>
+              Multiple matchers without an explicit condition default to
+              <code>or</code>, which is usually not what you want for a
+              fingerprint.</li>
+          <li><strong>Writing a multi-step flow.</strong> The format is
+              intentionally single-request. If a check genuinely needs a
+              login, a token extraction, or a second request, it belongs
+              in a Go check, not a template.</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ───── CLI usage ───── -->
+    <div class="flag-card">
+      <div><span class="flag-name">CLI usage</span></div>
+      <div class="flag-desc">
+        Pass one or more paths to <code>--templates</code>. A <strong>file</strong>
+        loads exactly that YAML; a <strong>directory</strong> loads every
+        <code>.yml</code> / <code>.yaml</code> file inside it (non-recursive);
+        a <strong>glob</strong> loads every match.
+      </div>
+      <pre><span class="comment"># Single file</span>
+tachyon --target https://example.com \
+  --templates ./templates/admin-panel.yaml
+
+<span class="comment"># Directory — loads every *.yaml inside it</span>
+tachyon --target https://example.com \
+  --templates ./templates/cve-2024/
+
+<span class="comment"># Multiple sources, comma-separated</span>
+tachyon --target https://example.com \
+  --templates ./corp-checks.yaml,./templates/cve-2024/
+
+<span class="comment"># Glob</span>
+tachyon --target https://example.com \
+  --templates './templates/**/*.yaml'</pre>
+      <div class="flag-desc">
+        <strong>File layouts</strong> — a pack can hold one template or
+        many:
+      </div>
+      <pre><span class="comment"># Multi-template pack</span>
+templates:
+  - id: CHECK-A
+    name: ...
+    request: {...}
+    matchers: [...]
+  - id: CHECK-B
+    name: ...
+    request: {...}
+    matchers: [...]
+
+<span class="comment"># Single template under a `template:` key</span>
+template:
+  id: CHECK-A
+  name: ...
+  request: {...}
+  matchers: [...]
+
+<span class="comment"># Or flat — fields at the top of the file</span>
+id: CHECK-A
+name: ...
+request:
+  method: GET
+  path: /admin/
+matchers:
+  - type: status
+    status: [200]</pre>
+      <div class="use-case">
+        <strong>Loading errors</strong> fail the scan with a clear
+        message: <code>bad template CHECK-A (./corp-checks.yaml):
+        matcher[0]: regex matcher requires regex: [..]</code>. Fix and
+        re-run; templates never partially load.
+      </div>
+      <div class="use-case" style="border-left-color:var(--accent2)">
+        <strong>Worked examples:</strong> see
+        <code>templates/examples/</code> in the source tree for runnable
+        samples covering status+regex fingerprints, body word matches,
+        and header inspection.
+      </div>
     </div>
   </section>
 
@@ -1316,12 +1712,12 @@ tachyon --web --bind 0.0.0.0</pre>
     </div>
 
     <div class="scenario">
-      <h3>Scenario 6 — Scoped Bug Bounty Scan with Custom Signatures</h3>
-      <div class="scenario-label">Scope-restricted, custom CVE signatures, external API wordlist</div>
+      <h3>Scenario 6 — Scoped Bug Bounty Scan with Custom Templates</h3>
+      <div class="scenario-label">Scope-restricted, custom CVE templates, external API wordlist</div>
       <pre>tachyon --target https://example.com \
   -N \
   --scope ./bounty-scope.yaml \
-  --signatures ./cve-2024-checks/ \
+  --templates ./cve-2024-checks/ \
   --wordlist ./wordlists/api-routes.txt \
   --no-searchsploit \
   --output json \

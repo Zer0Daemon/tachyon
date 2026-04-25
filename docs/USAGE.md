@@ -450,21 +450,41 @@ These flags extend what Tachyon looks for beyond its built-in checks.
 
 ---
 
-### `--signatures <paths>`
+### `--templates <paths>`
 
-**What it does:** Loads additional YAML signature/template packs. Accepts a comma-separated list of file paths, directory paths, or glob patterns. Tachyon supports Nuclei-template compatibility for custom checks — see `docs/NUCLEI_COMPAT.md`.
+**What it does:** Loads additional Tachyon Template YAML packs. Accepts a comma-separated list of file paths, directory paths, or glob patterns.
 
 **Use case:** Organization-specific checks (custom admin panels, proprietary frameworks), checks for recently disclosed CVEs not yet in Tachyon's core, or client-specific vulnerability patterns.
 
-```bash
-# Load a single custom signature file
-tachyon --target https://example.com --signatures ./my-checks.yaml
+**Schema:** Each template has `id`, `name`, `severity`, a `request` block (`method`, `path`, optional `headers`), and a list of `matchers` of type `status`, `word`, or `regex`. Combine matchers with `matchers_condition: and|or` (default `or`). No DSL, no nested conditions, no payload fuzzing — keep checks readable.
 
-# Load an entire directory of signature packs
-tachyon --target https://example.com --signatures ./signatures/custom/
+```yaml
+# my-checks.yaml
+templates:
+  - id: APP-ADMIN-PANEL
+    name: Exposed admin panel
+    severity: HIGH
+    request:
+      method: GET
+      path: /admin/
+    matchers_condition: and
+    matchers:
+      - type: status
+        status: [200]
+      - type: word
+        part: body
+        words: ["Admin Console", "Sign in"]
+```
+
+```bash
+# Load a single custom template file
+tachyon --target https://example.com --templates ./my-checks.yaml
+
+# Load an entire directory of template packs
+tachyon --target https://example.com --templates ./templates/custom/
 
 # Multiple sources
-tachyon --target https://example.com --signatures ./corp-checks.yaml,./cve-2024/
+tachyon --target https://example.com --templates ./corp-checks.yaml,./cve-2024/
 ```
 
 ---
@@ -1096,13 +1116,13 @@ tachyon --target http://192.168.100.50:8080 \
   --verbose
 ```
 
-### Scenario 6: Scoped Bug Bounty Scan with Custom Signatures
+### Scenario 6: Scoped Bug Bounty Scan with Custom Templates
 
 ```bash
 tachyon --target https://example.com \
   -N \
   --scope ./bounty-scope.yaml \
-  --signatures ./cve-2024-checks/ \
+  --templates ./cve-2024-checks/ \
   --wordlist ./wordlists/api-routes.txt \
   --no-searchsploit \
   --output json \

@@ -213,64 +213,37 @@ func TestCmdInjection_DetectsShellSleep(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Nuclei compat — DSL evaluator smoke tests
+// Template matcher smoke tests
 // ---------------------------------------------------------------------------
 
-func TestDSL_BasicComparisons(t *testing.T) {
+func TestTemplateMatcher_WordAndRegex(t *testing.T) {
 	rsp := &httpx.Response{
 		StatusCode: 200,
-		Body:       []byte("the quick brown fox jumps over the lazy dog, roots:x:0:0 admin"),
+		Body:       []byte("the quick brown fox jumps over the lazy dog"),
 	}
-	cases := []struct {
-		expr string
-		want bool
-	}{
-		{`status_code == 200`, true},
-		{`status_code != 200`, false},
-		{`status_code >= 200 && status_code < 300`, true},
-		{`len(body) > 10`, true},
-		{`len(body) < 5`, false},
-		{`contains(body, "roots:x:0:0")`, true},
-		{`contains(body, "nope")`, false},
-		{`contains(lower(body), "admin")`, true},
-		{`startswith(body, "the quick")`, true},
-		{`endswith(body, "admin")`, true},
-		{`regex("fox|cat", body)`, true},
-		{`regex("(?i)ADMIN", body)`, true},
-		{`status_code == 200 && contains(body, "fox")`, true},
-		{`status_code == 404 || contains(body, "fox")`, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.expr, func(t *testing.T) {
-			got := evalDSL([]string{tc.expr}, "or", rsp)
-			if got != tc.want {
-				t.Errorf("evalDSL(%q) = %v, want %v", tc.expr, got, tc.want)
-			}
-		})
-	}
-}
 
-func TestDSL_UnknownEvaluatesFalse(t *testing.T) {
-	// Unsupported tokens should fail closed.
-	rsp := &httpx.Response{StatusCode: 200, Body: []byte("hello")}
-	if evalDSL([]string{`interactsh_protocol == "dns"`}, "or", rsp) {
-		t.Error("expected unsupported DSL to evaluate false")
+	wordM, err := compileMatcher(TemplateMatcher{Type: "word", Part: "body", Words: []string{"fox"}})
+	if err != nil {
+		t.Fatalf("compile word: %v", err)
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Binary matcher smoke test
-// ---------------------------------------------------------------------------
-
-func TestBinaryMatcher_FindsPNGHeader(t *testing.T) {
-	// 89 50 4E 47 0D 0A 1A 0A = PNG file signature
-	pngHeader := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00}
-	rsp := &httpx.Response{StatusCode: 200, Body: pngHeader}
-	if !evalBinaryMatcher([]string{"89504E470D0A1A0A"}, "or", "body", rsp) {
-		t.Error("expected binary matcher to find PNG header")
+	if !evalMatcher(wordM, rsp) {
+		t.Error("word matcher should hit 'fox'")
 	}
-	if evalBinaryMatcher([]string{"DEADBEEF"}, "or", "body", rsp) {
-		t.Error("unexpected match for DEADBEEF")
+
+	regexM, err := compileMatcher(TemplateMatcher{Type: "regex", Part: "body", Regex: []string{"qu.ck"}})
+	if err != nil {
+		t.Fatalf("compile regex: %v", err)
+	}
+	if !evalMatcher(regexM, rsp) {
+		t.Error("regex matcher should hit 'quick'")
+	}
+
+	statusM, err := compileMatcher(TemplateMatcher{Type: "status", Status: []int{200, 301}})
+	if err != nil {
+		t.Fatalf("compile status: %v", err)
+	}
+	if !evalMatcher(statusM, rsp) {
+		t.Error("status matcher should hit 200")
 	}
 }
 

@@ -264,7 +264,9 @@ Crawler:
   --crawl-level <n>        Explicit level 1-4, equivalent to --crawlN.
 
 Detection Extensions:
-  --signatures <paths>     Comma-separated signature pack paths (file/dir/glob)
+  --templates <paths>      Comma-separated Tachyon Template pack paths
+                           (file/dir/glob). See docs/USAGE.md for the
+                           YAML schema (id/name/severity/request/matchers).
   --wordlist <paths>       Path corpus for D-001 path discovery (comma-separated
                            file/dir/glob). Hits drive a recursive D-001 -> C-001
                            loop: every 200/3xx becomes an extra crawl seed so
@@ -559,6 +561,6 @@ func printPluginList() {
         fmt.Println("  CH-xxx       Attack chain correlation (runs after Phase 2)")
         fmt.Println("")
         fmt.Println("Custom checks:")
-        fmt.Println("  Use --signatures to load YAML checks/templates.")
-        fmt.Println("  Nuclei-template compatibility: see docs/NUCLEI_COMPAT.md")
+        fmt.Println("  Use --templates to load Tachyon Template YAML packs.")
+        fmt.Println("  Schema: id, name, severity, request{method,path}, matchers[word|regex|status].")
 }

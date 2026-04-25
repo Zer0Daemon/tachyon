@@ -89,10 +89,10 @@ Generate HTML report:
 ./tachyon --target https://example.com --output html > report.html
 ```
 
-Load YAML signatures/templates:
+Load Tachyon Template YAML packs:
 
 ```bash
-./tachyon --target https://example.com --signatures "./signatures/*.yaml"
+./tachyon --target https://example.com --templates "./templates/*.yaml"
 ```
 
 Load external discovery corpus (plain wordlist or Nikto-style DB lines):
