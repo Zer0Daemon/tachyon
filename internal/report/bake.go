@@ -1,6 +1,7 @@
 package report
 
 import (
+	"fmt"
 	"net/url"
 	"sort"
 	"strconv"
@@ -10,6 +11,13 @@ import (
 	"github.com/Zer0Daemon/tachyon/internal/report/references"
 	"github.com/Zer0Daemon/tachyon/types"
 )
+
+// maxEvidencePerFinding caps the number of evidence rows kept on a
+// merged finding. The renderers paginate, but past ~20 the operator
+// is reading variants of the same proof, not new information. The
+// prioritisation pass picks the strongest, most diverse rows so the
+// top of the list always surfaces the most actionable evidence first.
+const maxEvidencePerFinding = 20
 
 // BakeResults normalizes, deduplicates, merges, sorts, AND enriches
 // findings with round-5 additions: per-finding PoC reproduction,
@@ -32,19 +40,36 @@ func BakeResults(in types.Results) types.Results {
 		return out
 	}
 
-	merged := make(map[string]types.Finding, len(in.Findings))
+	// Group by (vulnID + normalized URL + location + parameter +
+	// signal type / context). Findings with different signals or
+	// contexts are kept separate even when the URL/param match,
+	// because they evidence distinct vulnerabilities.
+	type bucket struct {
+		f     types.Finding
+		count int
+	}
+	merged := make(map[string]*bucket, len(in.Findings))
+	order := make([]string, 0, len(in.Findings))
 	for _, f := range in.Findings {
 		nf := normalizeFinding(f, in.ScanTarget)
 		k := dedupeKey(nf)
 		if cur, ok := merged[k]; ok {
-			merged[k] = mergeFinding(cur, nf)
+			cur.f = mergeFinding(cur.f, nf)
+			cur.count++
 		} else {
-			merged[k] = nf
+			merged[k] = &bucket{f: nf, count: 1}
+			order = append(order, k)
 		}
 	}
 
 	out.Findings = out.Findings[:0]
-	for _, f := range merged {
+	for _, k := range order {
+		b := merged[k]
+		f := b.f
+		f.Evidence = prioritizeEvidence(f.Evidence, maxEvidencePerFinding)
+		if b.count > 1 {
+			f.Description = appendVariantCount(f.Description, b.count)
+		}
 		out.Findings = append(out.Findings, f)
 	}
 	out.Findings = clusterFindings(out.Findings)
@@ -124,6 +149,10 @@ func enrichFinding(f types.Finding) types.Finding {
 	if repro := BuildReproduction(f); repro != nil {
 		f.Repro = repro
 	}
+
+	// 4. Context-aware confidence calibration. Runs last so it sees
+	//    the merged evidence list and the calibrated severity.
+	f = applyConfidenceCalibration(f)
 
 	return f
 }
@@ -420,12 +449,334 @@ func normalizeFinding(f types.Finding, target string) types.Finding {
 	return f
 }
 
+// dedupeKey groups findings that evidence the same underlying issue.
+// Two findings share a key only when ALL of these match:
+//
+//   - vulnerability ID
+//   - normalized URL (scheme + host + path; query stripped)
+//   - location (HTTP method + body type, e.g. "GET-query",
+//     "POST-form-body", "POST-json-body")
+//   - injected parameter
+//   - signal type / context — XSS reflected/stored/DOM + html context
+//     (script/attribute/text/url-attribute/...), SSRF direct/blind/
+//     metadata, SQLi error-signature/boolean/time-based, etc.
+//
+// The signal/context segment is the load-bearing one: a reflected XSS
+// in a `script` block is a different finding from a reflected XSS in
+// an `attribute` value on the same param/URL — different exploitation
+// path, different remediation guidance — so they MUST NOT be merged.
+// Same logic for SSRF where blind (OOB-only) and direct (metadata
+// fingerprint) carry very different impact signals.
 func dedupeKey(f types.Finding) string {
 	return strings.Join([]string{
-		f.VulnerabilityID,
-		f.Request.URL,
-		f.Description,
+		strings.ToUpper(strings.TrimSpace(f.VulnerabilityID)),
+		normalizedBaseURL(f.Request.URL),
+		findingLocation(f),
+		findingParameter(f),
+		findingSignal(f),
 	}, "|")
+}
+
+// findingLocation labels where the injection point lives — query
+// string, form body, JSON body, header, etc. Distinct locations are
+// distinct findings even on the same URL/param: many apps sanitise
+// query input but pass POST bodies straight to the renderer.
+func findingLocation(f types.Finding) string {
+	method := strings.ToUpper(strings.TrimSpace(f.Request.Method))
+	if method == "" {
+		method = "GET"
+	}
+	bodyType := ""
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "body_type"); v != "" {
+			bodyType = strings.ToLower(v)
+			break
+		}
+	}
+	switch {
+	case method == "POST" && bodyType == "json":
+		return "POST-json-body"
+	case method == "POST" && bodyType == "form":
+		return "POST-form-body"
+	case method == "POST":
+		return "POST-body"
+	default:
+		return method + "-query"
+	}
+}
+
+// findingParameter returns the injected parameter for grouping. We
+// prefer the structured Request.InjectedParam, falling back to a
+// `param=...` value in evidence notes for checks that don't populate
+// the field yet. Empty string means "no parameter" (e.g. discovery
+// hits) and is itself a valid grouping bucket.
+func findingParameter(f types.Finding) string {
+	if v := strings.TrimSpace(f.Request.InjectedParam); v != "" {
+		return strings.ToLower(v)
+	}
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "param"); v != "" {
+			return strings.ToLower(v)
+		}
+	}
+	return ""
+}
+
+// findingSignal classifies the detection signal and execution context
+// so distinct vulnerability shapes don't collapse. Returns a stable,
+// canonicalised string scoped per vuln family:
+//
+//	X-001  →  "<reflected|stored|dom>:<html|attribute|script|url-attribute|...>"
+//	S-003  →  "<direct|blind|metadata>"
+//	SS-001 →  "metadata:<provider>"
+//	S-001  →  composite of error-signature/boolean/time-based/...
+//
+// Other check IDs fall back to the verification method, lower-cased
+// and stripped of whitespace, so distinct evidence pathways still
+// cluster sensibly without bespoke handling.
+func findingSignal(f types.Finding) string {
+	id := strings.ToUpper(strings.TrimSpace(f.VulnerabilityID))
+	switch id {
+	case "X-001":
+		return xssSignal(f)
+	case "S-003":
+		return ssrfSignal(f)
+	case "SS-001":
+		return metadataSignal(f)
+	}
+	method := strings.ToLower(strings.TrimSpace(f.Verification.Method))
+	method = strings.ReplaceAll(method, " ", "")
+	return method
+}
+
+// xssSignal returns "<kind>:<context>" for an XSS finding. Kind is
+// one of reflected / stored / dom (defaulting to "reflected" since
+// the current X-001 path is reflection-only). Context is the HTML
+// classification embedded in the evidence notes by classifyHTMLContext
+// — script/attribute-*/text/url-attribute/comment.
+func xssSignal(f types.Finding) string {
+	kind := "reflected"
+	method := strings.ToLower(f.Verification.Method)
+	desc := strings.ToLower(f.Description)
+	switch {
+	case strings.Contains(method, "stored") || strings.Contains(desc, "stored"):
+		kind = "stored"
+	case strings.Contains(method, "dom") || strings.Contains(desc, "dom"):
+		kind = "dom"
+	}
+
+	ctxKind := ""
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "context"); v != "" {
+			ctxKind = strings.ToLower(v)
+			break
+		}
+	}
+	if ctxKind == "" {
+		// Try to pull from description ("Context: text").
+		if i := strings.Index(desc, "context:"); i >= 0 {
+			rest := strings.TrimSpace(desc[i+len("context:"):])
+			end := strings.IndexAny(rest, ",) ")
+			if end > 0 {
+				ctxKind = strings.TrimSpace(rest[:end])
+			} else {
+				ctxKind = rest
+			}
+		}
+	}
+	if ctxKind == "" {
+		ctxKind = "unknown"
+	}
+	return kind + ":" + ctxKind
+}
+
+// ssrfSignal classifies an S-003 finding as direct (response-side
+// connect-error echo), blind (OOB callback only), or metadata
+// (loopback/metadata target labelled in evidence). The label note
+// the SSRF check writes ("loopback-ipv4", "loopback-hostname",
+// "cloud-metadata") drives the metadata sub-classification.
+func ssrfSignal(f types.Finding) string {
+	method := strings.ToLower(f.Verification.Method)
+	if strings.Contains(method, "oob") || strings.Contains(method, "out-of-band") {
+		return "blind"
+	}
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "target"); v != "" {
+			lower := strings.ToLower(v)
+			if strings.Contains(lower, "metadata") {
+				return "metadata"
+			}
+			return "direct:" + lower
+		}
+	}
+	return "direct"
+}
+
+// metadataSignal classifies an SS-001 finding by cloud provider so
+// AWS-IMDS hits and GCP-metadata hits remain distinct findings even
+// when the same param drives both probes.
+func metadataSignal(f types.Finding) string {
+	for _, ev := range f.Evidence {
+		if v := extractNoteValue(ev.Notes, "provider"); v != "" {
+			return "metadata:" + strings.ToLower(v)
+		}
+	}
+	return "metadata"
+}
+
+// appendVariantCount adds the "(N variants detected)" badge to a
+// description, replacing any pre-existing badge so the count stays
+// accurate when bake runs more than once on the same input.
+func appendVariantCount(desc string, n int) string {
+	if n <= 1 {
+		return desc
+	}
+	desc = strings.TrimSpace(desc)
+	if i := strings.LastIndex(desc, "("); i >= 0 && strings.HasSuffix(desc, "variants detected)") {
+		desc = strings.TrimSpace(desc[:i])
+	}
+	return fmt.Sprintf("%s (%d variants detected)", desc, n)
+}
+
+// prioritizeEvidence orders rows so the strongest, most diverse
+// proofs render first, then trims to `cap` entries. The renderer
+// shows the head of the slice; this is what the operator reads.
+//
+// Ranking:
+//
+//   - executed / time-based / metadata signals beat reflection-only
+//   - "summary" rows are pinned to the front so cluster summaries
+//     stay visible
+//   - "confirm" / "trigger" outrank "base" rows (proof beats baseline)
+//   - higher status codes break ties between otherwise-equal rows
+//   - within equal weight, prefer payload diversity — once a payload
+//     is represented, additional rows with the same payload drop in
+//     priority so the top of the list shows distinct attacks
+func prioritizeEvidence(in []types.Evidence, cap int) []types.Evidence {
+	if cap <= 0 || len(in) == 0 {
+		return in
+	}
+
+	type ranked struct {
+		ev      types.Evidence
+		weight  int
+		idx     int
+		payload string
+	}
+	ranks := make([]ranked, 0, len(in))
+	for i, ev := range in {
+		ranks = append(ranks, ranked{
+			ev:      ev,
+			weight:  evidenceStrength(ev),
+			idx:     i,
+			payload: extractNoteValue(ev.Notes, "payload"),
+		})
+	}
+
+	sort.SliceStable(ranks, func(i, j int) bool {
+		if ranks[i].weight != ranks[j].weight {
+			return ranks[i].weight > ranks[j].weight
+		}
+		// Pin "summary" first within equal weight so cluster headers
+		// sit at the top of the rendered evidence block.
+		ai, bi := ranks[i].ev.Step == "summary", ranks[j].ev.Step == "summary"
+		if ai != bi {
+			return ai
+		}
+		// Higher status codes (5xx > 4xx > 2xx) tend to indicate the
+		// more interesting probe — sort them ahead of plain 200s.
+		if ranks[i].ev.StatusCode != ranks[j].ev.StatusCode {
+			return ranks[i].ev.StatusCode > ranks[j].ev.StatusCode
+		}
+		return ranks[i].idx < ranks[j].idx
+	})
+
+	out := make([]types.Evidence, 0, cap)
+	seenPayload := map[string]struct{}{}
+	deferred := make([]ranked, 0, len(ranks))
+	for _, r := range ranks {
+		if len(out) >= cap {
+			break
+		}
+		if r.payload != "" {
+			if _, dup := seenPayload[r.payload]; dup {
+				deferred = append(deferred, r)
+				continue
+			}
+			seenPayload[r.payload] = struct{}{}
+		}
+		out = append(out, r.ev)
+	}
+	// Fill remaining capacity with deferred rows so we don't drop
+	// signal entirely when every row shares a payload.
+	for _, r := range deferred {
+		if len(out) >= cap {
+			break
+		}
+		out = append(out, r.ev)
+	}
+	return out
+}
+
+// evidenceStrength scores a row by how strong the underlying signal
+// is. The numbers don't have units; only the ordering matters.
+//
+//	100  summary headers (cluster overview)
+//	 90  time-based / sleep proof (DB executed our payload)
+//	 85  headless execution / alert fired
+//	 80  metadata fingerprint (verified backend fetch)
+//	 75  connect-error echo / OOB callback (verified)
+//	 65  double-reflection or boolean confirm
+//	 50  single reflection / status-flip
+//	 40  unverified or info-only signals
+//	 20  base / baseline rows
+func evidenceStrength(ev types.Evidence) int {
+	step := strings.ToLower(strings.TrimSpace(ev.Step))
+	notes := strings.ToLower(ev.Notes)
+	if step == "summary" {
+		return 100
+	}
+
+	switch {
+	case strings.Contains(notes, "time-based"),
+		strings.Contains(notes, "sleep"),
+		strings.Contains(notes, "pg_sleep"),
+		strings.Contains(notes, "waitfor delay"):
+		return 90
+	case strings.Contains(notes, "headless-alert"),
+		strings.Contains(notes, "headless-execution"),
+		strings.Contains(notes, "headless-dom"),
+		strings.Contains(notes, "executed"):
+		return 85
+	case strings.Contains(notes, "matched_fingerprint"),
+		strings.Contains(notes, "fingerprint"),
+		strings.Contains(notes, "metadata"):
+		return 80
+	case strings.Contains(notes, "connect-error"),
+		strings.Contains(notes, "matched_fragment"),
+		strings.Contains(notes, "oob"),
+		strings.Contains(notes, "callback"):
+		return 75
+	case strings.Contains(notes, "double-reflection"),
+		strings.Contains(notes, "boolean"),
+		strings.Contains(notes, "directional"):
+		return 65
+	}
+
+	switch step {
+	case "confirm":
+		return 70
+	case "trigger":
+		return 60
+	case "evidence":
+		return 50
+	case "base":
+		return 20
+	}
+	if strings.Contains(notes, "did not execute") || strings.Contains(notes, "reflection-only") {
+		return 40
+	}
+	return 50
 }
 
 func mergeFinding(a, b types.Finding) types.Finding {
