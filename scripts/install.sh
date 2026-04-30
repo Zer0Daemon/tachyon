@@ -3,11 +3,14 @@
 # install.sh
 # ==========
 #
-# Installer for Tachyon on Debian / Ubuntu / Kali / their derivatives.
+# Installer for Tachyon. Primary target is Debian/Ubuntu/Kali, but
+# the package-install paths also support Arch (pacman), Fedora/RHEL
+# (dnf/yum), and openSUSE (zypper).
 #
 # What it does:
 #   1. Checks the host has the build prerequisites (go, git, make).
-#      Installs them via apt if missing and --install-deps was passed.
+#      Installs them via the detected package manager if missing and
+#      --install-deps was passed.
 #   2. Builds the tachyon binary from the current source tree.
 #   3. Installs the binary to /usr/local/bin/tachyon (or --prefix).
 #   4. Installs searchsploit (package: exploitdb) and runs its
@@ -63,13 +66,13 @@ die()  { printf "%s✗%s %s\n" "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 
 usage() {
     cat <<EOF
-${C_BOLD}Tachyon installer for Debian-family systems${C_RESET}
+${C_BOLD}Tachyon installer (Debian / Ubuntu / Kali / Arch / Fedora / openSUSE)${C_RESET}
 
 Usage:
   sudo ./install.sh [options]
 
 Options:
-  --install-deps      apt-install go/git/make if any are missing
+  --install-deps      install go/git/make via the detected package manager
   --prefix <path>     Install prefix (default: /usr/local)
   --enable-web        Install and enable a systemd unit for the web UI
                       (binds 127.0.0.1:8080, generates a fresh token)
@@ -101,8 +104,72 @@ need_root() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
-is_debian_family() {
-    [[ -f /etc/debian_version ]] || grep -qiE 'debian|ubuntu|kali' /etc/os-release 2>/dev/null
+# Detect the host package manager once. Sets PKG_MGR to one of:
+#   apt | pacman | dnf | yum | zypper | unknown
+# This drives both the prerequisite-install path and the searchsploit
+# install path so we don't hardcode apt-get all over the script.
+detect_pkg_mgr() {
+    if   have apt-get; then PKG_MGR=apt
+    elif have pacman;  then PKG_MGR=pacman
+    elif have dnf;     then PKG_MGR=dnf
+    elif have yum;     then PKG_MGR=yum
+    elif have zypper;  then PKG_MGR=zypper
+    else PKG_MGR=unknown
+    fi
+}
+
+# Install one or more packages. Args are package names in apt naming;
+# the function maps them to the active package manager. Pass the
+# logical names (e.g. "go git make exploitdb") and let this translate.
+pkg_install() {
+    local pkgs=("$@")
+    case "$PKG_MGR" in
+        apt)
+            apt-get update -qq
+            # Map "go" → golang-go on apt.
+            local mapped=()
+            for p in "${pkgs[@]}"; do
+                case "$p" in
+                    go) mapped+=("golang-go") ;;
+                    *)  mapped+=("$p") ;;
+                esac
+            done
+            apt-get install -y -qq "${mapped[@]}"
+            ;;
+        pacman)
+            local mapped=()
+            for p in "${pkgs[@]}"; do
+                case "$p" in
+                    go) mapped+=("go") ;;
+                    *)  mapped+=("$p") ;;
+                esac
+            done
+            pacman -Sy --noconfirm --needed "${mapped[@]}"
+            ;;
+        dnf|yum)
+            local mapped=()
+            for p in "${pkgs[@]}"; do
+                case "$p" in
+                    go) mapped+=("golang") ;;
+                    *)  mapped+=("$p") ;;
+                esac
+            done
+            "$PKG_MGR" install -y "${mapped[@]}"
+            ;;
+        zypper)
+            local mapped=()
+            for p in "${pkgs[@]}"; do
+                case "$p" in
+                    go) mapped+=("go") ;;
+                    *)  mapped+=("$p") ;;
+                esac
+            done
+            zypper --non-interactive install "${mapped[@]}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 # ---- uninstall path ----
@@ -127,9 +194,12 @@ log "Tachyon installer starting"
 log "Source dir: $SOURCE_DIR"
 log "Install prefix: $PREFIX"
 
-if ! is_debian_family; then
-    warn "This script is tuned for Debian/Ubuntu/Kali. On other distros use the"
-    warn "generic Makefile or: go build -o tachyon ."
+detect_pkg_mgr
+log "Package manager: $PKG_MGR"
+if [[ "$PKG_MGR" == "unknown" ]]; then
+    warn "No supported package manager found (apt/pacman/dnf/yum/zypper)."
+    warn "The build will still work if go/git/make are already installed,"
+    warn "but --install-deps and the searchsploit install step will be skipped."
 fi
 
 # ---- prerequisites ----
@@ -140,9 +210,11 @@ done
 
 if [[ ${#missing[@]} -gt 0 ]]; then
     if [[ $INSTALL_DEPS -eq 1 ]]; then
+        if [[ "$PKG_MGR" == "unknown" ]]; then
+            die "missing: ${missing[*]} and no supported package manager. Install them manually."
+        fi
         log "Installing missing prerequisites: ${missing[*]}"
-        apt-get update -qq
-        apt-get install -y -qq golang-go git make || die "apt install failed"
+        pkg_install go git make || die "package install failed"
         ok "prerequisites installed"
     else
         die "missing: ${missing[*]}. Re-run with --install-deps or install them yourself."
@@ -152,11 +224,16 @@ fi
 go_version="$(go version | awk '{print $3}' | sed 's/^go//')"
 log "Using Go $go_version"
 
-# Minimum Go version check. Tachyon's go.mod requires 1.22.
+# Minimum Go version check. Sourced from go.mod so this stays honest
+# when the module is bumped. Falls back to a hard floor if go.mod is
+# missing for some reason.
+GO_MIN="$(awk '/^go [0-9]/ {print $2; exit}' "$SOURCE_DIR/go.mod" 2>/dev/null || echo "1.26")"
+go_min_major=$(echo "$GO_MIN" | cut -d. -f1)
+go_min_minor=$(echo "$GO_MIN" | cut -d. -f2)
 go_major=$(echo "$go_version" | cut -d. -f1)
 go_minor=$(echo "$go_version" | cut -d. -f2)
-if [[ $go_major -lt 1 ]] || [[ $go_major -eq 1 && $go_minor -lt 22 ]]; then
-    die "Tachyon requires Go 1.22+ (found $go_version). Upgrade with: sudo apt install -t $(lsb_release -cs)-backports golang-go"
+if [[ $go_major -lt $go_min_major ]] || [[ $go_major -eq $go_min_major && $go_minor -lt $go_min_minor ]]; then
+    die "Tachyon requires Go $GO_MIN+ (found $go_version). On Debian/Ubuntu try: sudo apt install -t $(lsb_release -cs 2>/dev/null)-backports golang-go, or grab the latest from https://go.dev/dl/"
 fi
 
 # ---- build ----
@@ -246,11 +323,16 @@ elif have searchsploit; then
         fi
     fi
 else
-    log "Installing exploitdb package (provides searchsploit)"
-    apt-get install -y -qq exploitdb || {
-        warn "apt install exploitdb failed — Tachyon will still work, but E-001 enrichment will be disabled"
+    if [[ "$PKG_MGR" == "unknown" ]]; then
+        warn "no supported package manager — cannot install exploitdb. E-001 enrichment will be disabled."
         SKIP_SEARCHSPLOIT=1
-    }
+    else
+        log "Installing exploitdb package (provides searchsploit) via $PKG_MGR"
+        if ! pkg_install exploitdb; then
+            warn "package install failed — Tachyon will still work, but E-001 enrichment will be disabled"
+            SKIP_SEARCHSPLOIT=1
+        fi
+    fi
     if [[ $SKIP_SEARCHSPLOIT -eq 0 ]]; then
         ok "installed searchsploit"
         if ! exploitdb_populated; then
