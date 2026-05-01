@@ -156,12 +156,18 @@ func fakeTemplateEngine(input string) string {
 // ---------------------------------------------------------------------------
 
 func TestBlindSQLi_DetectsSleepPayload(t *testing.T) {
-	// Server that sleeps when it sees a SLEEP(n) payload in `id`.
+	// Server that parses SLEEP(N) / PG_SLEEP(N) and sleeps for N seconds.
+	// Crucially, N=0 (the production code's control probe) is a no-op,
+	// so the control check passes and a finding can be emitted on the
+	// first matching payload — without this, every payload's control
+	// would also trigger a sleep and the whole loop would time out.
+	sleepRE := regexp.MustCompile(`SLEEP\((\d+)\)`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := r.URL.Query().Get("id")
-		if strings.Contains(strings.ToUpper(id), "SLEEP(") {
-			// Very short sleep so tests don't take forever.
-			time.Sleep(2100 * time.Millisecond)
+		id := strings.ToUpper(r.URL.Query().Get("id"))
+		if m := sleepRE.FindStringSubmatch(id); m != nil {
+			if n, _ := strconv.Atoi(m[1]); n > 0 {
+				time.Sleep(time.Duration(n)*time.Second + 100*time.Millisecond)
+			}
 		}
 		fmt.Fprint(w, "ok")
 	}))
@@ -188,11 +194,15 @@ func TestBlindSQLi_DetectsSleepPayload(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCmdInjection_DetectsShellSleep(t *testing.T) {
-	// Server that sleeps when it sees a sleep N command fragment in `ip`.
+	// Server that parses `sleep N` and sleeps for N seconds. N=0 is a
+	// no-op so the production check's zero-sleep control passes.
+	shSleepRE := regexp.MustCompile(`sleep\s+(\d+)`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		v := r.URL.Query().Get("ip")
-		if strings.Contains(v, "sleep ") {
-			time.Sleep(3100 * time.Millisecond)
+		if m := shSleepRE.FindStringSubmatch(v); m != nil {
+			if n, _ := strconv.Atoi(m[1]); n > 0 {
+				time.Sleep(time.Duration(n)*time.Second + 100*time.Millisecond)
+			}
 		}
 		fmt.Fprint(w, "done")
 	}))

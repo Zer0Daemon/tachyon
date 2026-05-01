@@ -21,6 +21,11 @@ type htmlFinding struct {
 	Confidence  float64
 	Evidence    []types.Evidence
 
+	// Pentest-style narrative sections, rendered above evidence.
+	Summary string
+	Impact  string
+	Fix     string
+
 	// ChainOrigin, when non-nil, flags a finding as produced by
 	// the attack-chaining follow-up phase. Template renders a
 	// compact "from source (depth=N, parent=ID)" badge.
@@ -57,6 +62,7 @@ func ToHTML(results types.Results) ([]byte, error) {
 		if sev == "" {
 			sev = "INFO"
 		}
+		s := BuildSummarySections(f)
 		items = append(items, htmlFinding{
 			ID:          f.VulnerabilityID,
 			Severity:    sev,
@@ -67,6 +73,9 @@ func ToHTML(results types.Results) ([]byte, error) {
 			Verified:    f.Verification.Status,
 			Confidence:  f.Verification.Confidence,
 			Evidence:    f.Evidence,
+			Summary:     s.Summary,
+			Impact:      s.Impact,
+			Fix:         s.Fix,
 			ChainOrigin: f.ChainOrigin,
 		})
 	}
@@ -199,6 +208,8 @@ const htmlTemplate = `<!doctype html>
     .card.sev-medium   { border-left: 4px solid #f59e0b; }
     .card.sev-low      { border-left: 4px solid #3b82f6; }
     .card.sev-info     { border-left: 4px solid #9ca3af; }
+
+    .narrative { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 6px; padding: 8px 10px; line-height: 1.45; }
   </style>
 </head>
 <body>
@@ -226,7 +237,8 @@ const htmlTemplate = `<!doctype html>
         <div class="card sev-{{ .SevLower }}">
           <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span>{{ if .ChainOrigin }} <span class="pill" title="chained finding">chain · {{ .ChainOrigin.Source }} · depth {{ .ChainOrigin.Depth }} · parent {{ .ChainOrigin.ParentID }}</span>{{ end }}</div>
           <div class="url">{{ .URL }}</div>
-          <div style="margin-top:8px;">{{ .Description }}</div>
+          {{ if .Summary }}<div class="narrative" style="margin-top:8px;"><div><strong>Summary</strong>: {{ .Summary }}</div>{{ if .Impact }}<div style="margin-top:4px;"><strong>Impact</strong>: {{ .Impact }}</div>{{ end }}{{ if .Fix }}<div style="margin-top:4px;"><strong>Fix</strong>: {{ .Fix }}</div>{{ end }}</div>{{ end }}
+          <div style="margin-top:8px;" class="small">{{ .Description }}</div>
           {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
           {{ if .Evidence }}
           <div class="evidence">
@@ -257,7 +269,8 @@ const htmlTemplate = `<!doctype html>
         <div class="card sev-{{ .SevLower }}">
           <div><span class="id">{{ .ID }}</span> <span class="pill">{{ .Severity }}</span> <span class="pill">verify={{ .Verified }}</span> <span class="pill">conf={{ printf "%.2f" .Confidence }}</span>{{ if .ChainOrigin }} <span class="pill" title="chained finding">chain · {{ .ChainOrigin.Source }} · depth {{ .ChainOrigin.Depth }} · parent {{ .ChainOrigin.ParentID }}</span>{{ end }}</div>
           <div class="url">{{ .URL }}</div>
-          <div style="margin-top:8px;">{{ .Description }}</div>
+          {{ if .Summary }}<div class="narrative" style="margin-top:8px;"><div><strong>Summary</strong>: {{ .Summary }}</div>{{ if .Impact }}<div style="margin-top:4px;"><strong>Impact</strong>: {{ .Impact }}</div>{{ end }}{{ if .Fix }}<div style="margin-top:4px;"><strong>Fix</strong>: {{ .Fix }}</div>{{ end }}</div>{{ end }}
+          <div style="margin-top:8px;" class="small">{{ .Description }}</div>
           {{ if .Remediation }}<div class="small" style="margin-top:6px;"><strong>Remediation</strong>: {{ .Remediation }}</div>{{ end }}
           {{ if .Evidence }}
           <div class="evidence">

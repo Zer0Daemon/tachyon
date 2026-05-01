@@ -194,12 +194,22 @@ func (c *CmdInjection) fireOOB(ctx context.Context, client *httpx.Client, base *
 
 type cmdSample struct {
 	median time.Duration
-	stddev time.Duration
-	count  int
+	// mad is the median absolute deviation — a robust spread estimator
+	// that is not fooled by a single slow request. We use it (rather
+	// than stddev) as the noise floor for variance checks because a
+	// localhost connection-setup spike can blow up stddev to multiple
+	// seconds and mask real findings.
+	mad   time.Duration
+	count int
 }
 
 func (c *CmdInjection) measureBaseline(ctx context.Context, client *httpx.Client, target string) cmdSample {
-	const n = 3
+	// 5 probes — first is discarded as a connection-warmup hit, leaving
+	// 4 samples. That's the minimum at which stddev (used downstream
+	// as a jitter floor) is statistically meaningful; with fewer
+	// samples a single localhost scheduling spike could fabricate a
+	// "noise floor" of multiple seconds and mask real findings.
+	const n = 5
 	samples := make([]time.Duration, 0, n)
 	for i := 0; i < n; i++ {
 		t0 := time.Now()
@@ -262,7 +272,11 @@ func (c *CmdInjection) probe(
 	if delta < want {
 		return nil
 	}
-	if baseline.stddev > 0 && delta < 4*baseline.stddev {
+	// Variance check using MAD (median absolute deviation) — robust
+	// to a single slow baseline sample. 4×MAD is the noise band; if
+	// the delta is within it the timing signal is indistinguishable
+	// from natural jitter.
+	if baseline.count >= 4 && baseline.mad > 0 && delta < 4*baseline.mad {
 		return nil
 	}
 
@@ -281,7 +295,7 @@ func (c *CmdInjection) probe(
 			Step:       "baseline",
 			Title:      "Baseline RTT",
 			URL:        base.String(),
-			Notes:      fmt.Sprintf("median=%s stddev=%s n=%d", baseline.median, baseline.stddev, baseline.count),
+			Notes:      fmt.Sprintf("median=%s mad=%s n=%d", baseline.median, baseline.mad, baseline.count),
 			StatusCode: 0,
 		}, {
 			Step:       "trigger",
@@ -305,32 +319,17 @@ func computeCmdStats(samples []time.Duration) cmdSample {
 	sorted := make([]time.Duration, len(samples))
 	copy(sorted, samples)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	median := sorted[len(sorted)/2]
+	med := sorted[len(sorted)/2]
 
-	var sum float64
-	for _, s := range samples {
-		sum += float64(s)
+	devs := make([]time.Duration, len(samples))
+	for i, s := range samples {
+		d := s - med
+		if d < 0 {
+			d = -d
+		}
+		devs[i] = d
 	}
-	mean := sum / float64(len(samples))
-	var sumsq float64
-	for _, s := range samples {
-		d := float64(s) - mean
-		sumsq += d * d
-	}
-	// Avoid importing math here — a simple Newton iteration is fine for n<=5
-	// and keeps the import list tight.
-	stddev := time.Duration(sqrtFloat(sumsq / float64(len(samples))))
-	return cmdSample{median: median, stddev: stddev, count: len(samples)}
-}
-
-// sqrtFloat avoids pulling in math just for one stddev call.
-func sqrtFloat(x float64) float64 {
-	if x <= 0 {
-		return 0
-	}
-	z := x
-	for i := 0; i < 8; i++ {
-		z = (z + x/z) / 2
-	}
-	return z
+	sort.Slice(devs, func(i, j int) bool { return devs[i] < devs[j] })
+	mad := devs[len(devs)/2]
+	return cmdSample{median: med, mad: mad, count: len(samples)}
 }

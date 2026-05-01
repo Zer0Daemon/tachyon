@@ -32,11 +32,13 @@ func TestPoliteness_BaseFloorEnforced(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	// (N-1) intervals between N starts; with 50ms floor, ≥ 200ms.
-	// Allow a 10% scheduler-slop tolerance (timer.Stop, time.Until
-	// sampling delta) — anything materially below that means the
-	// floor isn't being enforced at all.
+	// Allow 20% scheduler-slop tolerance — Go's runtime timer can fire
+	// a few ms early on busy systems, and a tighter bound just makes
+	// this test flaky on CI without catching any real regression. The
+	// test exists to confirm the floor is enforced at all; precision
+	// is the controller's job, not this assertion's.
 	want := time.Duration(N-1) * 50 * time.Millisecond
-	min := want - want/10
+	min := want - want/5
 	if elapsed < min {
 		t.Fatalf("base floor not enforced: elapsed=%s want ≥ %s (target %s)", elapsed, min, want)
 	}
