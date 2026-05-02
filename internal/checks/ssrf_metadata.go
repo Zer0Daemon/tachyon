@@ -103,6 +103,38 @@ func (s *SSRFMetadata) fireOOB(ctx context.Context, client *httpx.Client, base *
 	}
 }
 
+// stripReflectedSSRFPayload removes every reasonable rendering of the
+// injected URL from `body` so that fingerprint matching only sees
+// content the server actually fetched. Without this, the bare echo
+// of the URL in HTML (or JSON, or an error page) trivially matches
+// fingerprints like `computeMetadata` that are substrings of the URL
+// itself.
+//
+// We strip:
+//   - the raw URL
+//   - URL-decoded form (browsers/servers may decode before reflecting)
+//   - just the host
+//   - just the path component
+//
+// All variants applied; no-op when the substring isn't present.
+func stripReflectedSSRFPayload(body, injected, paramName string) string {
+	cleaned := body
+	cleaned = strings.ReplaceAll(cleaned, injected, "")
+	if dec, err := url.QueryUnescape(injected); err == nil && dec != injected {
+		cleaned = strings.ReplaceAll(cleaned, dec, "")
+	}
+	if u, err := url.Parse(injected); err == nil {
+		if u.Host != "" {
+			cleaned = strings.ReplaceAll(cleaned, u.Host, "")
+		}
+		if u.Path != "" && u.Path != "/" {
+			cleaned = strings.ReplaceAll(cleaned, u.Path, "")
+		}
+	}
+	_ = paramName // reserved for param-aware redaction if needed
+	return cleaned
+}
+
 func paramSuggestsFetcher(name string) bool {
 	lower := strings.ToLower(name)
 	for _, hint := range []string{
@@ -167,8 +199,13 @@ func (s *SSRFMetadata) Run(ctx context.Context, client *httpx.Client, ep engine.
 			if err != nil || rsp == nil {
 				continue
 			}
-			// Look for any provider fingerprint in the response body.
-			body := string(rsp.Body)
+			// Reflection guard: if the metadata URL is echoed in the
+			// body (params reflected into HTML, error pages, JSON),
+			// substrings of the URL — `computeMetadata`, `instance/`,
+			// `iam/` — match for trivial reasons. Strip every variant
+			// of the injected URL before fingerprint matching so only
+			// content the server fetched can satisfy a probe.
+			body := stripReflectedSSRFPayload(string(rsp.Body), probe.url, p.Name)
 			hit := ""
 			for _, fp := range probe.fingerprint {
 				if strings.Contains(body, fp) {

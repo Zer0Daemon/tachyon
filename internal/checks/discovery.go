@@ -52,6 +52,10 @@ func (d *Discovery) Run(ctx context.Context, client *httpx.Client, ep engine.End
 	var findings []types.Finding
 	var discovered []engine.Endpoint
 
+	// Soft-404 oracle: hosts with a wildcard handler return 200 for
+	// every path. Without this, every wordlist entry looks "found".
+	soft404 := soft404Probe(ctx, client, base)
+
 	paths := d.paths
 	if len(paths) == 0 {
 		paths = types.GlobalPaths
@@ -65,6 +69,15 @@ func (d *Discovery) Run(ctx context.Context, client *httpx.Client, ep engine.End
 
 		if !isDiscoveryInterestingStatus(rsp.StatusCode) {
 			continue
+		}
+		// If the host's catch-all returns this exact response, the
+		// path doesn't exist — skip unless body content positively
+		// confirms (.env keywords, .git magic, etc.) below.
+		isCatchAll := soft404.looksLikeSoft404(rsp.StatusCode, rsp.Body)
+		if isCatchAll {
+			if ok, _, _ := verifySensitiveContent(p, rsp.Body); !ok {
+				continue
+			}
 		}
 		// `discovered` still feeds downstream checks regardless of how
 		// we classify for reporting — filtering here would change what

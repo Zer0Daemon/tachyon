@@ -21,6 +21,7 @@
 package checks
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -57,6 +58,17 @@ func acceptedStatus(code int) bool {
 
 func (m *MethodTamper) Run(ctx context.Context, client *httpx.Client, ep engine.Endpoint) ([]types.Finding, []engine.Endpoint, error) {
 	var findings []types.Finding
+
+	// Baseline GET: catch-all routers return identical HTML for any
+	// verb. If PUT/DELETE/PATCH/TRACE returns byte-for-byte the same
+	// body as GET, the server isn't accepting the verb — it's just
+	// routing everything to the same handler.
+	var baselineBody []byte
+	if getReq, err := http.NewRequest(http.MethodGet, ep.URL, nil); err == nil {
+		if rsp, err := client.Do(ctx, getReq); err == nil && rsp != nil {
+			baselineBody = rsp.Body
+		}
+	}
 
 	// OPTIONS first — a permissive Allow header is useful even if the
 	// direct verb probes are filtered.
@@ -116,17 +128,24 @@ func (m *MethodTamper) Run(ctx context.Context, client *httpx.Client, ep engine.
 
 		sev := "HIGH"
 		note := fmt.Sprintf("method=%s status=%d", method, rsp.StatusCode)
+		traceEchoed := false
 		if method == http.MethodTrace {
-			body := string(rsp.Body)
-			echoed := strings.Contains(body, canary)
-			if !echoed {
+			traceEchoed = strings.Contains(string(rsp.Body), canary)
+			if traceEchoed {
+				note += " (header echoed — XST confirmed)"
+			} else {
 				// TRACE 200 without echo is weaker — it's enabled but
-				// no clear XST path. Still worth noting, at MEDIUM.
+				// no clear XST path. Worth noting, at MEDIUM.
 				sev = "MEDIUM"
 				note += " (no header echo observed)"
-			} else {
-				note += " (header echoed — XST confirmed)"
 			}
+		}
+		// Same body as GET → catch-all router, not real verb support.
+		// TRACE with confirmed canary echo is exempt: that proves the
+		// verb is actually being processed, not just routed.
+		if !(method == http.MethodTrace && traceEchoed) &&
+			len(baselineBody) > 0 && bytes.Equal(rsp.Body, baselineBody) {
+			continue
 		}
 
 		findings = append(findings, types.Finding{

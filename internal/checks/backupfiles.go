@@ -63,6 +63,11 @@ func (b *BackupFiles) Run(ctx context.Context, client *httpx.Client, ep engine.E
 	var findings []types.Finding
 	seen := map[string]struct{}{}
 
+	// Soft-404 oracle: hosts that return their homepage for every
+	// unknown path would otherwise produce a "backup file" finding
+	// for every entry in the standalone list.
+	soft404 := soft404Probe(ctx, client, base)
+
 	tryURL := func(u string) {
 		if _, ok := seen[u]; ok {
 			return
@@ -78,9 +83,9 @@ func (b *BackupFiles) Run(ctx context.Context, client *httpx.Client, ep engine.E
 		if rsp.StatusCode != http.StatusOK || len(rsp.Body) == 0 {
 			return
 		}
-		// Soft-404 guard: a random sibling path returning the same
-		// status+length means the server's 404 template is 200-OK.
-		// This is expensive, so we only do it once per base path.
+		if soft404.looksLikeSoft404(rsp.StatusCode, rsp.Body) {
+			return
+		}
 		findings = append(findings, types.Finding{
 			VulnerabilityID: "B-001",
 			Severity:        severityForBackup(u),
