@@ -355,24 +355,54 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         // endpoint so existing checks exercise broader parameter
         // combinations without any detection-logic changes. Capped at
         // +50% over the attack surface to keep the request budget sane.
+        //
+        // Forms (POST x-www-form-urlencoded) and JSON bodies surfaced by
+        // the crawler / JS mining are converted into mutate.Form and
+        // mutate.JSONBody so the same engine emits synthetic POST/JSON
+        // mutation URLs (carrying the body in the fragment marker).
+        // Findings on those URLs are tagged source=mutation:post or
+        // source=mutation:json so they're distinguishable in reports.
         mutatedURLs := map[string]struct{}{}
+        mutatedPOSTURLs := map[string]struct{}{}
+        mutatedJSONURLs := map[string]struct{}{}
         if cfg.MutateEnabled() {
                 mopts := mutate.Options{
-                        Level:    mutate.ParseLevel(cfg.MutateLevel),
+                        Level:     mutate.ParseLevel(cfg.MutateLevel),
                         GlobalCap: (len(attackTargets) + 1) / 2,
                 }
                 if scopePolicy != nil {
                         mopts.ScopeAllowed = scopePolicy.Allowed
                 }
+                var scopeFn func(string) bool
+                if scopePolicy != nil {
+                        scopeFn = scopePolicy.Allowed
+                }
+                mopts.Forms = collectMutationForms(crawler, scopeFn)
+                mopts.JSONBodies = collectMutationJSONBodies(crawler, scopeFn)
                 before := len(attackTargets)
                 var expanded []engine.Endpoint
-                expanded, mutatedURLs = mutate.MutateEndpoints(attackTargets, mopts)
+                var allMutated map[string]struct{}
+                expanded, allMutated = mutate.MutateEndpoints(attackTargets, mopts)
                 attackTargets = expanded
+                // Split the mutated set into URL / POST / JSON buckets so
+                // tagging is precise (source=mutation vs :post vs :json).
+                for u := range allMutated {
+                        switch {
+                        case strings.Contains(u, "#__POST__"):
+                                mutatedPOSTURLs[u] = struct{}{}
+                        case strings.Contains(u, "#__JSON__"):
+                                mutatedJSONURLs[u] = struct{}{}
+                        default:
+                                mutatedURLs[u] = struct{}{}
+                        }
+                }
                 if cfg.Verbose {
-                        log.Printf("Mutate: level=%s added %d endpoint%s (%d → %d)",
+                        log.Printf("Mutate: level=%s added %d url + %d post + %d json mutation%s (%d → %d, forms=%d json-bodies=%d)",
                                 mutateLevelName(mopts.Level),
-                                len(mutatedURLs), plural(len(mutatedURLs)),
-                                before, len(attackTargets))
+                                len(mutatedURLs), len(mutatedPOSTURLs), len(mutatedJSONURLs),
+                                plural(len(allMutated)),
+                                before, len(attackTargets),
+                                len(mopts.Forms), len(mopts.JSONBodies))
                 }
         }
 
@@ -389,6 +419,12 @@ func RunScannerWithConfig(ctx context.Context, cfg config.RuntimeConfig) error {
         phase2, _ := eng.RunPhase(ctx, vulnChecks, attackTargets)
         if len(mutatedURLs) > 0 {
                 tagMutationFindings(phase2.Findings, mutatedURLs)
+        }
+        if len(mutatedPOSTURLs) > 0 {
+                tagSourceFindings(phase2.Findings, mutatedPOSTURLs, "source=mutation:post")
+        }
+        if len(mutatedJSONURLs) > 0 {
+                tagSourceFindings(phase2.Findings, mutatedJSONURLs, "source=mutation:json")
         }
         if len(jsMinedURLs) > 0 {
                 tagSourceFindings(phase2.Findings, jsMinedURLs, "source=js-mining")

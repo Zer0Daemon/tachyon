@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Zer0Daemon/tachyon/internal/checks"
 	"github.com/Zer0Daemon/tachyon/internal/config"
 	"github.com/Zer0Daemon/tachyon/internal/engine"
 	"github.com/Zer0Daemon/tachyon/internal/mutate"
@@ -196,4 +197,74 @@ func mutateLevelName(l mutate.Level) string {
         default:
                 return "normal"
         }
+}
+
+// collectMutationForms converts the crawler's discovered HTML forms
+// into mutate.Form entries. Only POST forms are emitted — GET forms
+// are already URL-shaped and flow through the normal URL mutation
+// path (the crawler seeds the inputs into the query and that URL is
+// in attackTargets). De-duplicates on (action, sorted-fields) so two
+// pages exposing the same login form don't double-count toward the
+// per-body cap. Filters out anything the scope policy rejects.
+func collectMutationForms(crawler *checks.CrawlSeeds, scopeAllowed func(string) bool) []mutate.Form {
+        if crawler == nil || len(crawler.MinedForms) == 0 {
+                return nil
+        }
+        seen := map[string]struct{}{}
+        out := make([]mutate.Form, 0, len(crawler.MinedForms))
+        for _, f := range crawler.MinedForms {
+                if !strings.EqualFold(strings.TrimSpace(f.Method), "post") {
+                        continue
+                }
+                if scopeAllowed != nil && !scopeAllowed(f.Action) {
+                        continue
+                }
+                if len(f.Fields) == 0 {
+                        continue
+                }
+                fields := append([]string(nil), f.Fields...)
+                sort.Strings(fields)
+                key := f.Action + "|" + strings.Join(fields, ",")
+                if _, ok := seen[key]; ok {
+                        continue
+                }
+                seen[key] = struct{}{}
+                out = append(out, mutate.Form{
+                        Action: f.Action,
+                        Method: "POST",
+                        Fields: append([]string(nil), f.Fields...),
+                })
+        }
+        return out
+}
+
+// collectMutationJSONBodies converts the crawler's JS-mined non-GET
+// HTTP calls into mutate.JSONBody entries. De-dup is on
+// (URL, sorted-keys); empty bodies are skipped. Scope-filtered.
+func collectMutationJSONBodies(crawler *checks.CrawlSeeds, scopeAllowed func(string) bool) []mutate.JSONBody {
+        if crawler == nil || len(crawler.MinedJSONBodies) == 0 {
+                return nil
+        }
+        seen := map[string]struct{}{}
+        out := make([]mutate.JSONBody, 0, len(crawler.MinedJSONBodies))
+        for _, b := range crawler.MinedJSONBodies {
+                if scopeAllowed != nil && !scopeAllowed(b.URL) {
+                        continue
+                }
+                if len(b.Keys) == 0 {
+                        continue
+                }
+                keys := append([]string(nil), b.Keys...)
+                sort.Strings(keys)
+                key := b.URL + "|" + strings.Join(keys, ",")
+                if _, ok := seen[key]; ok {
+                        continue
+                }
+                seen[key] = struct{}{}
+                out = append(out, mutate.JSONBody{
+                        URL:  b.URL,
+                        Keys: append([]string(nil), b.Keys...),
+                })
+        }
+        return out
 }

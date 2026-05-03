@@ -7,24 +7,35 @@
 // ExtractParams(u), so every mutation propagates transparently through
 // the existing detection pipeline — no check touches are required.
 //
+// Body mutations (POST form fields, JSON bodies) are emitted as
+// synthetic URLs that carry the body payload in the URL fragment under
+// a discriminator marker (__POST__ or __JSON__). The original method
+// and field map are stored in a package-level metadata table that
+// callers can query via LookupBodyMetadata. Existing checks that only
+// look at the URL/path are unaffected; body-aware callers can opt in.
+//
 // Scope:
 //   - This package is deterministic: same input produces the same
 //     ordered output. Tests rely on that.
 //   - It does NOT issue HTTP. It only emits engine.Endpoint values.
-//   - Method / body-format variants (GET→POST mirrors, JSON/XML bodies)
-//     are intentionally out of scope: engine.Endpoint carries only a
-//     URL, and the SQLi / XSS checks already fuzz GET, POST-form, and
-//     POST-JSON themselves on any endpoint they see. Broadening the
-//     param set with new URL mutations is what actually increases
-//     coverage without modifying detection logic.
 package mutate
 
 import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Zer0Daemon/tachyon/internal/engine"
+)
+
+// Synthetic URL discriminators. Encoded as URL fragments so the rest
+// of the scanner pipeline (which only looks at scheme/host/path/query)
+// is unaffected, while body-aware lookups can pull the original
+// method/body via LookupBodyMetadata.
+const (
+	postMarker = "__POST__"
+	jsonMarker = "__JSON__"
 )
 
 // Level controls how aggressively MutateEndpoints generates variants.
@@ -65,6 +76,86 @@ type Options struct {
 	// ScopeAllowed, if non-nil, is called on every candidate URL.
 	// Candidates that return false are dropped.
 	ScopeAllowed func(rawURL string) bool
+
+	// Forms supplies discovered HTML form / x-www-form-urlencoded
+	// surfaces. POST forms are mutated into synthetic URLs with the
+	// __POST__ marker. GET forms should be passed as URL inputs
+	// instead; they're skipped here.
+	Forms []Form
+
+	// JSONBodies supplies discovered JSON request surfaces (from
+	// captured requests, JS mining, etc.). Mutated into synthetic
+	// URLs with the __JSON__ marker. Only shallow keys are used —
+	// callers are responsible for flattening nested objects to the
+	// depth they want exercised (≤ 2 per spec).
+	JSONBodies []JSONBody
+
+	// MaxJSONKeys caps the number of keys mutated per JSON body.
+	// Zero → 10. Bodies whose key count exceeds the cap are
+	// truncated, not skipped.
+	MaxJSONKeys int
+
+	// MaxJSONBodyBytes is the upper bound (in bytes) on the
+	// rendered JSON body size; bodies exceeding it are skipped to
+	// avoid request-budget blowup. Zero → 2048.
+	MaxJSONBodyBytes int
+
+	// PerBodyCap limits mutations per Form / JSONBody (not counting
+	// the input itself). Zero → 4 (low) / 6 (normal) / 8 (high) per
+	// the safety-controls budget.
+	PerBodyCap int
+}
+
+// Form is a discovered application/x-www-form-urlencoded surface
+// (typically from <form method="post">).
+type Form struct {
+	Action string   // absolute action URL
+	Method string   // "POST" or "GET"; GET forms are skipped (use URL inputs)
+	Fields []string // form input names
+}
+
+// JSONBody is a discovered JSON request surface.
+type JSONBody struct {
+	URL  string   // absolute endpoint URL the JSON was sent to
+	Keys []string // shallow keys to mutate (caller flattens depth ≤ 2)
+}
+
+// BodyMetadata describes the original method and body payload behind
+// a synthetic mutation URL. Returned by LookupBodyMetadata.
+type BodyMetadata struct {
+	Method      string            // "POST"
+	ContentType string            // "application/x-www-form-urlencoded" or "application/json"
+	Fields      map[string]string // field/key → mutated value (snapshot at emission)
+}
+
+var (
+	bodyMetaMu sync.RWMutex
+	bodyMeta   = map[string]BodyMetadata{}
+)
+
+// LookupBodyMetadata returns the body-mutation context registered for
+// a synthetic mutation URL emitted by this package. ok is false if the
+// URL isn't a synthetic body mutation (or hasn't been registered).
+func LookupBodyMetadata(syntheticURL string) (BodyMetadata, bool) {
+	bodyMetaMu.RLock()
+	defer bodyMetaMu.RUnlock()
+	m, ok := bodyMeta[syntheticURL]
+	return m, ok
+}
+
+// ResetBodyMetadata clears the package-level metadata table. Intended
+// for tests; production code accumulates metadata across MutateEndpoints
+// calls (each synthetic URL is unique by design).
+func ResetBodyMetadata() {
+	bodyMetaMu.Lock()
+	defer bodyMetaMu.Unlock()
+	bodyMeta = map[string]BodyMetadata{}
+}
+
+func registerBodyMeta(u string, m BodyMetadata) {
+	bodyMetaMu.Lock()
+	defer bodyMetaMu.Unlock()
+	bodyMeta[u] = m
 }
 
 // commonParams is the seed-in-if-absent list. Ordered so the
@@ -203,7 +294,132 @@ func MutateEndpoints(inputs []engine.Endpoint, opts Options) (out []engine.Endpo
 			}
 		}
 	}
+
+	// Pass 3: form (POST) mutations. Each form group produces up to
+	// PerBodyCap synthetic URLs registered in the metadata table.
+	bodyCap := resolveBodyCap(opts)
+	for _, f := range opts.Forms {
+		if globalCap > 0 && produced >= globalCap {
+			return out, mutated
+		}
+		method := strings.ToUpper(strings.TrimSpace(f.Method))
+		if method == "" {
+			method = "POST"
+		}
+		if method != "POST" {
+			// GET forms are URL-shaped — caller should pass them as
+			// URL inputs so they flow through the URL mutation path.
+			continue
+		}
+		if isStaticAssetURL(f.Action) {
+			continue
+		}
+		key := bodyGroupKey(method, f.Action, f.Fields)
+		if key == "" {
+			continue
+		}
+		if _, ok := mutSeen[key]; ok {
+			continue
+		}
+		mutSeen[key] = struct{}{}
+
+		variants := formVariantsFor(f.Action, f.Fields, opts.Level)
+		count := 0
+		for _, v := range variants {
+			if count >= bodyCap {
+				break
+			}
+			if globalCap > 0 && produced >= globalCap {
+				return out, mutated
+			}
+			if add(v.URL, true) {
+				registerBodyMeta(v.URL, BodyMetadata{
+					Method:      "POST",
+					ContentType: "application/x-www-form-urlencoded",
+					Fields:      v.Fields,
+				})
+				count++
+				produced++
+			}
+		}
+	}
+
+	// Pass 4: JSON-body mutations.
+	maxKeys := opts.MaxJSONKeys
+	if maxKeys <= 0 {
+		maxKeys = 10
+	}
+	maxBodyBytes := opts.MaxJSONBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = 2048
+	}
+	for _, j := range opts.JSONBodies {
+		if globalCap > 0 && produced >= globalCap {
+			return out, mutated
+		}
+		if isStaticAssetURL(j.URL) {
+			continue
+		}
+		keys := dedupNonEmpty(j.Keys)
+		if len(keys) == 0 {
+			continue
+		}
+		if len(keys) > maxKeys {
+			keys = keys[:maxKeys]
+		}
+		// Estimate rendered body size before producing variants. The
+		// estimate is the encoded "k=v" pair list, which matches the
+		// per-variant payload — a simple, conservative gate.
+		if estimatedJSONBodySize(keys) > maxBodyBytes {
+			continue
+		}
+		key := bodyGroupKey("JSON", j.URL, keys)
+		if key == "" {
+			continue
+		}
+		if _, ok := mutSeen[key]; ok {
+			continue
+		}
+		mutSeen[key] = struct{}{}
+
+		variants := jsonVariantsFor(j.URL, keys, opts.Level)
+		count := 0
+		for _, v := range variants {
+			if count >= bodyCap {
+				break
+			}
+			if globalCap > 0 && produced >= globalCap {
+				return out, mutated
+			}
+			if add(v.URL, true) {
+				registerBodyMeta(v.URL, BodyMetadata{
+					Method:      "POST",
+					ContentType: "application/json",
+					Fields:      v.Fields,
+				})
+				count++
+				produced++
+			}
+		}
+	}
+
 	return out, mutated
+}
+
+// resolveBodyCap mirrors resolvePerEndpointCap for body mutations.
+// Spec: max 4–8 per endpoint.
+func resolveBodyCap(opts Options) int {
+	if opts.PerBodyCap > 0 {
+		return opts.PerBodyCap
+	}
+	switch opts.Level {
+	case LevelLow:
+		return 4
+	case LevelHigh:
+		return 8
+	default:
+		return 6
+	}
 }
 
 // resolvePerEndpointCap applies the requirement's "max 8–12 per
@@ -357,12 +573,28 @@ func looksNumeric(s string) bool {
 // so two equivalent inputs don't appear twice in the output. Values
 // are preserved here — id=1 and id=2 key differently — so that
 // legitimate payload variants survive.
+//
+// Synthetic body-mutation fragments (__POST__... / __JSON__...) are
+// preserved and their embedded body params normalized so two
+// equivalent body mutations dedupe. Non-synthetic fragments are
+// stripped per RFC (fragments aren't sent server-side).
 func dedupKey(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil {
 		return ""
 	}
-	u.Fragment = ""
+	if marker, body, ok := splitSyntheticFragment(u.Fragment); ok {
+		// Normalize the body payload (sorted) so equivalent mutations
+		// collapse.
+		if body != "" {
+			if vals, perr := url.ParseQuery(body); perr == nil {
+				body = vals.Encode()
+			}
+		}
+		u.Fragment = marker + "?" + body
+	} else {
+		u.Fragment = ""
+	}
 	if u.Path == "" {
 		u.Path = "/"
 	}
@@ -372,11 +604,15 @@ func dedupKey(raw string) string {
 	return u.String()
 }
 
-// mutationGroupKey keys inputs by (scheme + host + path + sorted param
-// NAMES), ignoring values. Two inputs sharing a key produce identical
-// mutation sets, so we mutate only the first representative per group
-// to prevent input multiplicity from inflating output. Distinct from
-// dedupKey, which preserves values.
+// mutationGroupKey keys inputs by (method + scheme + host + path +
+// sorted param NAMES), ignoring values. Two inputs sharing a key
+// produce identical mutation sets, so we mutate only the first
+// representative per group. Distinct from dedupKey, which preserves
+// values.
+//
+// Method awareness: a URL whose fragment carries the __POST__ or
+// __JSON__ marker keys under that method, so GET:id, POST:id and
+// JSON:id are independent groups.
 func mutationGroupKey(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil {
@@ -389,8 +625,292 @@ func mutationGroupKey(raw string) string {
 	if path == "" {
 		path = "/"
 	}
-	names := sortedKeys(u.Query())
-	return u.Scheme + "://" + strings.ToLower(u.Host) + path + "?" + strings.Join(names, "&")
+	method := "GET"
+	var names []string
+	if marker, body, ok := splitSyntheticFragment(u.Fragment); ok {
+		switch marker {
+		case postMarker:
+			method = "POST"
+		case jsonMarker:
+			method = "JSON"
+		}
+		if vals, perr := url.ParseQuery(body); perr == nil {
+			names = sortedKeys(vals)
+		}
+	} else {
+		names = sortedKeys(u.Query())
+	}
+	return method + "|" + u.Scheme + "://" + strings.ToLower(u.Host) + path + "?" + strings.Join(names, "&")
+}
+
+// bodyGroupKey produces the dedup-group key for a body mutation
+// source (Form or JSONBody) without round-tripping through a URL.
+// Same shape as mutationGroupKey so the two key spaces collide
+// (intentionally — a URL input and a same-shape body input shouldn't
+// both be mutated as if independent).
+func bodyGroupKey(method, rawURL string, names []string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return ""
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	path := u.Path
+	if path == "" {
+		path = "/"
+	}
+	cp := dedupNonEmpty(names)
+	sort.Strings(cp)
+	return method + "|" + u.Scheme + "://" + strings.ToLower(u.Host) + path + "?" + strings.Join(cp, "&")
+}
+
+// splitSyntheticFragment recognises fragments shaped like
+//   __POST__?k=v&k2=v2   or   __JSON__?k=v
+// and returns the marker, the body-param substring (without the leading
+// "?"), and ok. Other fragments return ok=false.
+func splitSyntheticFragment(frag string) (marker, body string, ok bool) {
+	if frag == "" {
+		return "", "", false
+	}
+	for _, m := range []string{postMarker, jsonMarker} {
+		if !strings.HasPrefix(frag, m) {
+			continue
+		}
+		rest := frag[len(m):]
+		if rest == "" {
+			return m, "", true
+		}
+		if rest[0] != '?' {
+			return "", "", false
+		}
+		return m, rest[1:], true
+	}
+	return "", "", false
+}
+
+// bodyVariant pairs a synthetic URL with the field map that produced it.
+type bodyVariant struct {
+	URL    string
+	Fields map[string]string
+}
+
+// formVariantsFor produces synthetic POST mutation URLs for one form.
+// The mutation rules mirror variantsFor (URL params): seed common
+// params absent from the form, flip booleans on existing fields, swap
+// numeric values. Output is deterministic.
+func formVariantsFor(action string, fields []string, level Level) []bodyVariant {
+	base, err := url.Parse(strings.TrimSpace(action))
+	if err != nil || base == nil {
+		return nil
+	}
+	if base.Scheme == "" || base.Host == "" {
+		return nil
+	}
+	baseline := baselineFieldValues(fields)
+	existingNames := sortedNames(baseline)
+
+	var seeds []string
+	for _, name := range commonParams {
+		if _, ok := baseline[name]; ok {
+			continue
+		}
+		seeds = append(seeds, name)
+	}
+
+	emit := func(out *[]bodyVariant, key, val string) {
+		fmap := cloneStringMap(baseline)
+		fmap[key] = val
+		*out = append(*out, bodyVariant{
+			URL:    buildSyntheticURL(base, postMarker, fmap),
+			Fields: fmap,
+		})
+	}
+
+	var out []bodyVariant
+	// (a) Seed common params absent from the form.
+	for _, name := range seeds {
+		emit(&out, name, commonParamSeeds[name])
+	}
+	// (b) Bool flips on existing fields with bool-shaped names.
+	for _, name := range existingNames {
+		flips, ok := boolFlips[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		for _, val := range flips {
+			emit(&out, name, val)
+		}
+	}
+	// (c) Numeric variants on numeric-looking baselines (LevelNormal+).
+	if level >= LevelNormal {
+		for _, name := range existingNames {
+			if !looksNumeric(baseline[name]) {
+				continue
+			}
+			for _, val := range numericVariants {
+				emit(&out, name, val)
+			}
+		}
+	}
+	return out
+}
+
+// jsonVariantsFor produces synthetic JSON mutation URLs. Same rule set
+// as forms plus a small string-injection-marker pass on string-valued
+// shallow keys (LevelNormal+).
+func jsonVariantsFor(rawURL string, keys []string, level Level) []bodyVariant {
+	base, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || base == nil {
+		return nil
+	}
+	if base.Scheme == "" || base.Host == "" {
+		return nil
+	}
+	baseline := baselineFieldValues(keys)
+	existingNames := sortedNames(baseline)
+
+	var seeds []string
+	for _, name := range commonParams {
+		if _, ok := baseline[name]; ok {
+			continue
+		}
+		seeds = append(seeds, name)
+	}
+
+	emit := func(out *[]bodyVariant, key, val string) {
+		fmap := cloneStringMap(baseline)
+		fmap[key] = val
+		*out = append(*out, bodyVariant{
+			URL:    buildSyntheticURL(base, jsonMarker, fmap),
+			Fields: fmap,
+		})
+	}
+
+	var out []bodyVariant
+	for _, name := range seeds {
+		emit(&out, name, commonParamSeeds[name])
+	}
+	for _, name := range existingNames {
+		flips, ok := boolFlips[strings.ToLower(name)]
+		if !ok {
+			continue
+		}
+		for _, val := range flips {
+			emit(&out, name, val)
+		}
+	}
+	if level >= LevelNormal {
+		for _, name := range existingNames {
+			if !looksNumeric(baseline[name]) {
+				continue
+			}
+			for _, val := range numericVariants {
+				emit(&out, name, val)
+			}
+		}
+		for _, name := range existingNames {
+			if looksNumeric(baseline[name]) {
+				continue
+			}
+			for _, val := range stringInjectionMarkers {
+				emit(&out, name, val)
+			}
+		}
+	}
+	return out
+}
+
+// stringInjectionMarkers are short canary values that broaden coverage
+// for handlers that branch on string content (empty, null, quote).
+// Detection probes from individual checks still run on top.
+var stringInjectionMarkers = []string{"", "null", "tachyon'"}
+
+// baselineFieldValues maps each field name to a plausible default
+// value. Field names matching commonParamSeeds inherit those seeds;
+// others get a generic "tachyon" placeholder.
+func baselineFieldValues(names []string) map[string]string {
+	out := make(map[string]string, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if v, ok := commonParamSeeds[strings.ToLower(n)]; ok {
+			out[n] = v
+			continue
+		}
+		out[n] = "tachyon"
+	}
+	return out
+}
+
+// buildSyntheticURL returns base + "#<marker>?<encoded fields>". The
+// fragment carries the body so the URL is a stable identifier the
+// scanner pipeline can dedupe on.
+func buildSyntheticURL(base *url.URL, marker string, fields map[string]string) string {
+	u := *base
+	u.RawQuery = "" // body lives in the fragment, not the query
+	vals := url.Values{}
+	for k, v := range fields {
+		vals.Set(k, v)
+	}
+	u.Fragment = marker + "?" + vals.Encode()
+	return u.String()
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func sortedNames(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func dedupNonEmpty(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// estimatedJSONBodySize approximates the rendered JSON body for a key
+// list using a baseline map. Used to gate against the
+// MaxJSONBodyBytes safety cap before producing variants.
+func estimatedJSONBodySize(keys []string) int {
+	baseline := baselineFieldValues(keys)
+	n := 2 // {}
+	first := true
+	for k, v := range baseline {
+		if !first {
+			n++ // ,
+		}
+		first = false
+		n += len(k) + len(v) + 5 // "k":"v"
+	}
+	return n
 }
 
 // staticExt is the set of file extensions we refuse to mutate.

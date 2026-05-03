@@ -53,6 +53,38 @@ type CrawlSeeds struct {
 	// types.GlobalParameters before Phase 2 so existing fuzzers
 	// pick them up.
 	MinedParams []string
+
+	// MinedForms is populated during RunSeeds with each HTML form
+	// discovered (action resolved to an absolute URL, method, input
+	// names). The scanner reads this after RunSeeds returns and
+	// converts entries with method=POST into mutate.Form so the
+	// mutation engine produces synthetic POST URLs.
+	MinedForms []ExtractedForm
+
+	// MinedJSONBodies is populated during RunSeeds when JSMining is
+	// on, from JS-mined HTTP calls whose method is non-GET (POST,
+	// PUT, PATCH). Each entry pairs the called URL with the param
+	// names captured near the call site (typically request body
+	// keys). The scanner converts these into mutate.JSONBody.
+	MinedJSONBodies []ExtractedJSONBody
+}
+
+// ExtractedForm is the public crawl view of one HTML form: the
+// resolved (absolute) action URL, the form's HTTP method
+// (lower-case per HTML spec), and the names of nested
+// <input>/<textarea>/<select> elements.
+type ExtractedForm struct {
+	Action string
+	Method string
+	Fields []string
+}
+
+// ExtractedJSONBody is the public crawl view of one JS-mined HTTP
+// call that likely sends a JSON request body. URL is absolute; Keys
+// are object-literal keys captured near the call site.
+type ExtractedJSONBody struct {
+	URL  string
+	Keys []string
 }
 
 func NewCrawlSeeds() *CrawlSeeds {
@@ -180,6 +212,20 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 				if c.Verbose {
 					log.Printf("Crawl:   js-mine %s (from %s)", n, sourcePage)
 				}
+			}
+			// Non-GET HTTP calls (POST/PUT/PATCH/DELETE) detected
+			// via fetch/axios/XHR plumbing typically carry a JSON
+			// body. Surface them so the scanner can feed them into
+			// mutate.JSONBody. Drop the query string from the URL
+			// since JSON parameters live in the body, not the URL.
+			method := strings.ToUpper(strings.TrimSpace(ep.Method))
+			if method != "" && method != "GET" && method != "HEAD" && method != "OPTIONS" && len(ep.Params) > 0 {
+				bodyURL := *u
+				bodyURL.RawQuery = ""
+				c.MinedJSONBodies = append(c.MinedJSONBodies, ExtractedJSONBody{
+					URL:  bodyURL.String(),
+					Keys: append([]string(nil), ep.Params...),
+				})
 			}
 		}
 		for _, p := range res.Params {
@@ -358,6 +404,19 @@ func (c *CrawlSeeds) RunSeeds(ctx context.Context, client *httpx.Client, seeds [
 			addEndpoint(resolved)
 			if item.depth < maxDepth && strings.EqualFold(f.method, "get") && sameHost(base, resolved) && looksLikeNavigablePath(resolved.Path) {
 				enqueue(normalizeURL(resolved), item.depth+1)
+			}
+			// Publish the form so the scanner can feed POST forms
+			// into mutate.Form. We strip the seed-value query that
+			// the URL pass added above so the action URL is the
+			// canonical form target.
+			if sameHost(base, resolved) && len(f.inputs) > 0 {
+				actionAbs := *resolved
+				actionAbs.RawQuery = ""
+				c.MinedForms = append(c.MinedForms, ExtractedForm{
+					Action: actionAbs.String(),
+					Method: strings.ToLower(strings.TrimSpace(f.method)),
+					Fields: append([]string(nil), f.inputs...),
+				})
 			}
 		}
 
